@@ -45,6 +45,18 @@ _HIF4_SCALE_MIN_EXP = -48
 _HIF4_E6M2_BIAS = 48
 _BIT_WEIGHTS_LE = (1, 2, 4, 8, 16, 32, 64, 128)
 _BIT_WEIGHTS_BE = (128, 64, 32, 16, 8, 4, 2, 1)
+# Pre-allocated device bit-mask cache so ACLGraph capture never triggers H2D aclrtMemcpy.
+_BIT_MASK_CACHE: dict[tuple[torch.device, bool], torch.Tensor] = {}
+
+
+def _get_bit_masks(device: torch.device, little_endian: bool) -> torch.Tensor:
+    key = (device, little_endian)
+    masks = _BIT_MASK_CACHE.get(key)
+    if masks is None:
+        bit_weights = _BIT_WEIGHTS_LE if little_endian else _BIT_WEIGHTS_BE
+        masks = torch.tensor(bit_weights, dtype=torch.uint8, device=device)
+        _BIT_MASK_CACHE[key] = masks
+    return masks
 
 
 def _quantize_hif4_kernel(x: torch.Tensor, qdim: int) -> torch.Tensor:
@@ -132,9 +144,8 @@ def _unpack_uint8_to_bits_graph(
     little_endian: bool = True,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Unpack each uint8 byte into 8 scale factors in {1.0, 2.0} (graph-friendly)."""
-    bit_weights = _BIT_WEIGHTS_LE if little_endian else _BIT_WEIGHTS_BE
-    masks = torch.tensor(bit_weights, dtype=torch.uint8, device=u8_tensor.device)
+    """Unpack each uint8 byte into 8 scale factors in {1.0, 2.0} (ACLGraph-safe)."""
+    masks = _get_bit_masks(u8_tensor.device, little_endian)
     bits = u8_tensor.unsqueeze(-1).bitwise_and(masks).ne(0)
     return bits.to(out_dtype) + 1.0
 
@@ -413,6 +424,9 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
             self.enable_act_quant,
         )
         if self.online_dequant:
+            # Pre-populate the NPU bit-mask tensor before ACLGraph capture so
+            # online dequant never triggers a host-to-device memcpy during capture.
+            _get_bit_masks(layer.w13_weight.device, self.little_endian)
             # Keep packed uint8 weights and FP32 scales in HBM to avoid OOM on
             # 552B-class MoE models; dequantize per layer inside apply_gmm1/2.
             return
