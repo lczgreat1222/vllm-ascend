@@ -172,22 +172,23 @@ def unpack_dynamic_hif4_tensor(
     """
     init_shape = packed_tensor.shape
     target_shape = init_shape[:-1] + (init_shape[-1] * 2,)
-    result = torch.empty(target_shape, dtype=out_dtype, device=packed_tensor.device)
     packed_u8 = packed_tensor.view(torch.uint8) if packed_tensor.dtype == torch.int8 else packed_tensor.to(torch.uint8)
 
-    # Low nibble -> even indices (0::2)
+    # Low nibble -> even indices, high nibble -> odd indices.
+    # Use torch.stack + reshape instead of strided in-place slice writes
+    # (result[..., 0::2] = ...) which corrupt ACLGraph/NPUGraph replay when
+    # combined with online transpose views and temporary buffer release.
     low_nib = packed_u8 & 0x0F
     low_sign = 1.0 - 2.0 * ((low_nib >> 3) & 0x01).to(out_dtype)
     low_abs = (low_nib & 0x07).to(out_dtype) * 0.25
-    result[..., 0::2] = low_abs * low_sign
+    low_val = low_abs * low_sign
 
-    # High nibble -> odd indices (1::2)
     high_nib = (packed_u8 >> 4) & 0x0F
     high_sign = 1.0 - 2.0 * ((high_nib >> 3) & 0x01).to(out_dtype)
     high_abs = (high_nib & 0x07).to(out_dtype) * 0.25
-    result[..., 1::2] = high_abs * high_sign
+    high_val = high_abs * high_sign
 
-    return result
+    return torch.stack((low_val, high_val), dim=-1).reshape(target_shape)
 
 
 def unpack_hif4_scale_from_fp32_graph(
