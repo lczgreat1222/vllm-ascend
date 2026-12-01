@@ -502,11 +502,14 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
             need_trans=mlp_compute_input.need_trans,
         )
         w1_bias = getattr(layer, "w13_bias", None)
+        # Use split_item=3 (single concatenated input & output tensor): with
+        # split_item=2 + group_list_type=0 (MC2 cumsum) + online-dequantized
+        # transposed weight views, NPUGraph replay corrupts GMM output on A5.
         gate_up_out = torch_npu.npu_grouped_matmul(
             x=[x_q],
             weight=[w1],
             bias=[w1_bias.to(dtype=torch.float32)] if w1_bias is not None else None,
-            split_item=2,
+            split_item=3,
             group_list_type=mlp_compute_input.group_list_type,
             group_type=0,
             group_list=mlp_compute_input.group_list,
@@ -540,7 +543,7 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
             x=[hidden_states],
             weight=[w2],
             bias=[w2_bias.to(dtype=torch.float32)] if w2_bias is not None else None,
-            split_item=2,
+            split_item=3,
             group_list_type=mlp_compute_input.group_list_type,
             group_type=0,
             group_list=mlp_compute_input.group_list,
