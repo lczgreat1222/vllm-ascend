@@ -272,7 +272,7 @@ class TestAscendW4A4HiFPDynamicFusedMoEMethod:
         cfg._resolved_moe_quant_algo = "HIF4"
 
         fake_vllm_cfg = SimpleNamespace(
-            quant_config=SimpleNamespace(quant_description={}),
+            quant_config=SimpleNamespace(quant_description={}, get_name=lambda: "deepseek_v4_fp8"),
             parallel_config=SimpleNamespace(enable_eplb=False),
             model_config=SimpleNamespace(
                 architectures=["DeepseekV41ForCausalLM"],
