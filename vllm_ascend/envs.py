@@ -90,6 +90,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # Keep HiF4 MoE routed-expert weights packed in uint8+fp32 scales and
+    # dequantize per layer during grouped matmul to fit 552B-class models in HBM.
+    "VLLM_ASCEND_HIF4_ONLINE_DEQUANT": lambda: _bool_env("VLLM_ASCEND_HIF4_ONLINE_DEQUANT", True),
+    # Little-endian HiF4 FP32 scale layout (msmodelslim >= commit 10056b09 / device layout).
+    # Set to 0 only for legacy big-endian HiF4 checkpoints.
+    "VLLM_ASCEND_HIF4_SCALE_LITTLE_ENDIAN": lambda: _bool_env("VLLM_ASCEND_HIF4_SCALE_LITTLE_ENDIAN", True),
+    # Enable HiF4 fake quantization on activations for W4A4 simulation (set to 0 for W4A16 ablation).
+    "VLLM_ASCEND_HIF4_ACT_QUANT": lambda: _bool_env("VLLM_ASCEND_HIF4_ACT_QUANT", True),
 }
 
 # end-env-vars-definition

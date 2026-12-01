@@ -199,6 +199,19 @@ class AscendDeepseekV4FP8Config(DeepseekV4FP8Config):
         super().__init__(*args, **kwargs)
         self.quant_description = {}
 
+    def _get_moe_quant_algo(self) -> str:
+        algo = getattr(self, "moe_quant_algo", "") or ""
+        if algo:
+            return str(algo).upper()
+        try:
+            from vllm.config import get_current_vllm_config
+
+            hf_config = get_current_vllm_config().model_config.hf_config
+            quant_cfg = getattr(hf_config, "quantization_config", None) or {}
+            return str(quant_cfg.get("moe_quant_algo") or "").upper()
+        except Exception:
+            return ""
+
     def get_quant_method(
         self,
         layer: torch.nn.Module,
@@ -215,7 +228,11 @@ class AscendDeepseekV4FP8Config(DeepseekV4FP8Config):
             quant_method = AscendLinearMethod(scheme_class(self.weight_block_size))
             return quant_method
         if is_fused_moe_layer(layer):
-            if self.expert_dtype == "fp4":
+            moe_quant_algo = self._get_moe_quant_algo()
+            if moe_quant_algo in ("HIF4", "HIFP4"):
+                scheme_class = get_scheme_class("W4A4_HIFP4", "moe")
+                assert scheme_class is not None, "No scheme registered for W4A4_HIFP4/moe"
+            elif self.expert_dtype == "fp4":
                 scheme_class = get_scheme_class(FP8_METHOD, "ds_w4a8_moe")
                 assert scheme_class is not None, f"No scheme registered for {FP8_METHOD}/ds_w4a8_moe"
             else:
