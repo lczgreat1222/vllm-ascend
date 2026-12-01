@@ -260,6 +260,34 @@ class TestAscendW4A4HiFPDynamicFusedMoEMethod:
             with pytest.raises(RuntimeError, match="FUSED_MC2"):
                 method.apply(MagicMock(), torch.zeros(1, 64), torch.ones(1, 1), torch.zeros(1, 1, dtype=torch.int32), None, None)
 
+    def test_apply_builds_fused_experts_input(self):
+        from vllm_ascend.ascend_forward_context import MoECommType
+
+        method = AscendW4A4HiFPDynamicFusedMoEMethod()
+        comm = MagicMock()
+        comm.fused_experts.return_value = "ok"
+        fake_ctx = SimpleNamespace(moe_comm_type=MoECommType.MC2, moe_comm_method=comm)
+        layer = SimpleNamespace(
+            activation="silu",
+            swigluoai_uninterleave=False,
+            ascend_expert_map=None,
+            global_redundant_expert_num=0,
+            ascend_mc2_mask=None,
+            apply_router_weight_on_input=False,
+            ascend_pertoken_scale=None,
+        )
+        with patch("vllm_ascend.quantization.methods.w4a4.w4a4_hifp4._EXTRA_CTX", fake_ctx):
+            res = method.apply(
+                layer,
+                torch.zeros(2, 64, dtype=torch.bfloat16),
+                torch.ones(2, 2, dtype=torch.float32),
+                torch.zeros(2, 2, dtype=torch.int32),
+                None,
+                None,
+            )
+        assert res == "ok"
+        comm.fused_experts.assert_called_once()
+
     def test_deepseek_v4_fp8_config_routes_hif4_routed_experts_only(self):
         from vllm_ascend.quantization.configs.fp8_config import AscendDeepseekV4FP8Config
         from vllm_ascend.quantization.methods.w4a8 import AscendW4A8MXFPDSDynamicFusedMoEMethod

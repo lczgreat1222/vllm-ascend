@@ -23,7 +23,6 @@ from vllm.config import get_current_vllm_config
 from vllm.logger import logger
 
 import vllm_ascend.envs as envs_ascend
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -352,12 +351,6 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
         self.little_endian = envs_ascend.VLLM_ASCEND_HIF4_SCALE_LITTLE_ENDIAN
         self.online_dequant = envs_ascend.VLLM_ASCEND_HIF4_ONLINE_DEQUANT
         self.enable_act_quant = envs_ascend.VLLM_ASCEND_HIF4_ACT_QUANT
-        try:
-            vllm_config = get_current_vllm_config()
-            ascend_config = get_ascend_config()
-            self.dynamic_eplb = False if vllm_config.use_v2_model_runner else ascend_config.eplb_config.dynamic_eplb
-        except Exception:
-            self.dynamic_eplb = False
 
     @staticmethod
     def get_weight(
@@ -486,7 +479,6 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
                 topk_ids=topk_ids,
                 layer=layer,
                 quant_type=QuantType.NONE,
-                dynamic_eplb=self.dynamic_eplb,
                 expert_map=layer.ascend_expert_map,
                 global_redundant_expert_num=layer.global_redundant_expert_num,
                 mc2_mask=layer.ascend_mc2_mask,
