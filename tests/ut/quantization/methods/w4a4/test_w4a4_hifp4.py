@@ -440,3 +440,215 @@ class TestAscendW4A4HiFPDynamicFusedMoEMethod:
         assert g1.shape == (4, 128) and torch.equal(g1, torch.zeros_like(g1))
         assert g2.shape == (4, 64) and torch.equal(g2, torch.zeros_like(g2))
         fake_npu.npu_grouped_matmul.assert_not_called()
+
+    @pytest.mark.parametrize("apply_router_weight_on_input", [False, True])
+    def test_apply_hoists_gmm1_act_quant_before_dispatch(self, monkeypatch, apply_router_weight_on_input):
+        from vllm_ascend.ascend_forward_context import MoECommType
+
+        monkeypatch.setenv("VLLM_ASCEND_HIF4_ACT_QUANT", "1")
+        monkeypatch.setenv("VLLM_ASCEND_HIF4_USE_TRITON", "0")
+        method = AscendW4A4HiFPDynamicFusedMoEMethod()
+        x = torch.randn(3, 64, dtype=torch.bfloat16)
+        x_q_expected = quant_dequant_hif4(x)
+
+        seen_inputs = []
+
+        def fake_fused_experts(fused_experts_input, quant_method):
+            seen_inputs.append((fused_experts_input.hidden_states, quant_method._gmm1_act_prequantized))
+            return fused_experts_input.hidden_states
+
+        comm = SimpleNamespace(fused_experts=fake_fused_experts)
+        fake_ctx = SimpleNamespace(moe_comm_type=MoECommType.MC2, moe_comm_method=comm)
+        layer = SimpleNamespace(
+            activation="silu",
+            swigluoai_uninterleave=False,
+            ascend_expert_map=None,
+            global_redundant_expert_num=0,
+            ascend_mc2_mask=None,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+            ascend_pertoken_scale=None,
+        )
+        with patch("vllm_ascend.quantization.methods.w4a4.w4a4_hifp4._EXTRA_CTX", fake_ctx):
+            method.apply(
+                layer,
+                x,
+                torch.ones(3, 2, dtype=torch.float32),
+                torch.zeros(3, 2, dtype=torch.int32),
+                None,
+                None,
+            )
+
+        assert len(seen_inputs) == 1
+        dispatched_x, was_prequantized = seen_inputs[0]
+        assert method._gmm1_act_prequantized is False
+        if apply_router_weight_on_input:
+            assert was_prequantized is False
+            assert torch.equal(dispatched_x, x)
+        else:
+            assert was_prequantized is True
+            assert torch.equal(dispatched_x, x_q_expected)
+
+    @pytest.mark.parametrize("group_list_type", [0, 1])
+    def test_triton_byte_major_active_routing_and_scratch_reuse(self, monkeypatch, group_list_type):
+        import sys
+        import types
+
+        torch.manual_seed(77)
+        num_experts, hidden, inter = 4, 128, 64
+        counts = [0, 2, 0, 1]
+        m_buf = 6
+
+        w13_packed = torch.randint(0, 256, (num_experts, 2 * inter, hidden // 2), dtype=torch.uint8)
+        w2_packed = torch.randint(0, 256, (num_experts, hidden, inter // 2), dtype=torch.uint8)
+
+        def _rand_scales(shape):
+            f_u8 = (torch.randint(40, 50, shape, dtype=torch.int32) << 2) | torch.randint(0, 4, shape, dtype=torch.int32)
+            l2 = torch.randint(0, 256, shape, dtype=torch.int32)
+            l3 = torch.randint(0, 65536, shape, dtype=torch.int32)
+            return ((l3 << 16) | (l2 << 8) | f_u8).view(torch.float32)
+
+        w13_scale = _rand_scales((num_experts, 2 * inter, hidden // 64))
+        w2_scale = _rand_scales((num_experts, hidden, inter // 64))
+        x = torch.randn(m_buf, hidden, dtype=torch.bfloat16)
+        group_list = (
+            torch.tensor(counts, dtype=torch.int64).cumsum(0)
+            if group_list_type == 0
+            else torch.tensor(counts, dtype=torch.int64)
+        )
+
+        # Reference output from pre-unpacked weights.
+        w13_ref = dequantize_hif4_weight(w13_packed, w13_scale, little_endian=True, out_dtype=torch.bfloat16).transpose(
+            1, 2
+        )
+        w2_ref = dequantize_hif4_weight(w2_packed, w2_scale, little_endian=True, out_dtype=torch.bfloat16).transpose(
+            1, 2
+        )
+
+        routing_calls = 0
+        valid_rows_seen = []
+        scratch_ptrs = []
+        gmm_split_items = []
+
+        def fake_compute_active(gl, gl_type, n_exp, *, active_ids=None, meta=None):
+            nonlocal routing_calls
+            routing_calls += 1
+            c = torch.diff(gl, prepend=gl.new_zeros(1)) if gl_type == 0 else gl
+            act = torch.nonzero(c > 0, as_tuple=False).squeeze(-1).to(torch.int32)
+            active_ids[: act.numel()] = act
+            meta[0] = act.numel()
+            meta[1] = gl[-1] if gl_type == 0 else gl.sum()
+            return active_ids, meta
+
+        def fake_dequant_bt(packed_w, packed_s, *, little_endian=True, active_ids=None, meta=None, out=None, **kw):
+            scratch_ptrs.append(out.data_ptr())
+            n_act = int(meta[0].item())
+            for slot in range(n_act):
+                e = int(active_ids[slot].item())
+                w_e = packed_w[e].transpose(0, 1).contiguous()
+                s_e = packed_s[e].transpose(0, 1).contiguous()
+                out[e].copy_(
+                    dequantize_hif4_weight(w_e, s_e, little_endian=little_endian, out_dtype=torch.bfloat16).transpose(
+                        0, 1
+                    )
+                )
+            return out
+
+        def fake_qdq_triton(tensor, *, valid_rows_ptr=None):
+            valid_rows_seen.append(None if valid_rows_ptr is None else int(valid_rows_ptr.item()))
+            out = torch.empty_like(tensor)
+            rows = tensor.shape[0] if valid_rows_ptr is None else int(valid_rows_ptr.item())
+            if rows > 0:
+                out[:rows] = quant_dequant_hif4(tensor[:rows], use_triton=False)
+            return out
+
+        def fake_grouped_matmul(x, weight, bias=None, split_item=3, group_list_type=0, group_type=0, group_list=None):
+            gmm_split_items.append(split_item)
+            x_in, w_in = x[0], weight[0]
+            out = x_in.new_zeros((x_in.shape[0], w_in.shape[2]))
+            prev = 0
+            for e, val in enumerate(group_list.tolist()):
+                end = val if group_list_type == 0 else prev + val
+                if end > prev:
+                    out[prev:end] = torch.matmul(x_in[prev:end], w_in[e])
+                prev = end
+            return [out]
+
+        fake_triton_mod = types.ModuleType("vllm_ascend.ops.triton.hif4_dequant")
+        fake_triton_mod.compute_active_experts_triton = fake_compute_active
+        fake_triton_mod.dequantize_hif4_bt_triton = fake_dequant_bt
+        fake_triton_mod.quant_dequant_hif4_triton = fake_qdq_triton
+
+        monkeypatch.setenv("VLLM_ASCEND_HIF4_ONLINE_DEQUANT", "1")
+        monkeypatch.setenv("VLLM_ASCEND_HIF4_SCALE_LITTLE_ENDIAN", "1")
+        monkeypatch.setenv("VLLM_ASCEND_HIF4_ACT_QUANT", "1")
+        monkeypatch.setenv("VLLM_ASCEND_HIF4_USE_TRITON", "1")
+        method = AscendW4A4HiFPDynamicFusedMoEMethod()
+        layer = torch.nn.Module()
+        layer.w13_weight = torch.nn.Parameter(w13_packed.clone(), requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(w2_packed.clone(), requires_grad=False)
+        layer.w13_weight_scale = torch.nn.Parameter(w13_scale.clone(), requires_grad=False)
+        layer.w2_weight_scale = torch.nn.Parameter(w2_scale.clone(), requires_grad=False)
+
+        with (
+            patch(
+                "vllm_ascend.quantization.methods.w4a4.w4a4_hifp4._can_use_triton",
+                side_effect=lambda device, use_triton=True: bool(use_triton),
+            ),
+            patch(
+                "vllm_ascend.quantization.methods.w4a4.w4a4_hifp4.torch_npu",
+                SimpleNamespace(npu_grouped_matmul=fake_grouped_matmul),
+            ),
+            patch.dict(sys.modules, {"vllm_ascend.ops.triton.hif4_dequant": fake_triton_mod}),
+        ):
+            method.process_weights_after_loading(layer)
+            assert getattr(layer, "_hif4_byte_major", False) is True
+            assert layer.w13_weight.shape == (num_experts, hidden // 2, 2 * inter)
+            assert layer.w2_weight.shape == (num_experts, inter // 2, hidden)
+            assert layer.w13_weight_scale.shape == (num_experts, hidden // 64, 2 * inter)
+            assert layer.w2_weight_scale.shape == (num_experts, inter // 64, hidden)
+            # Calling process_weights_after_loading twice must be idempotent.
+            method.process_weights_after_loading(layer)
+            assert layer.w13_weight.shape == (num_experts, hidden // 2, 2 * inter)
+
+            mlp_in = SimpleNamespace(
+                layer=layer,
+                hidden_states=x.clone(),
+                group_list=group_list,
+                group_list_type=group_list_type,
+                need_trans=False,
+                topk_scales=None,
+            )
+            g1 = method.apply_gmm1(mlp_in)
+            gate, up = g1.chunk(2, dim=-1)
+            act = torch.nn.functional.silu(gate) * up
+            act_q, scale = method.apply_act_quant(mlp_in, act)
+            out = method.apply_gmm2(mlp_in, act_q, scale)
+
+        assert routing_calls == 1
+        assert valid_rows_seen == [3, 3]
+        assert len(scratch_ptrs) == 2 and scratch_ptrs[0] == scratch_ptrs[1]
+        assert gmm_split_items == [3, 3]
+
+        # Compare first 3 valid rows against reference BF16 calculation.
+        x_q_ref = quant_dequant_hif4(x[:3], use_triton=False)
+        g1_ref = fake_grouped_matmul([x_q_ref], [w13_ref], group_list_type=group_list_type, group_list=group_list)[0]
+        gate_r, up_r = g1_ref.chunk(2, dim=-1)
+        act_q_ref = quant_dequant_hif4(torch.nn.functional.silu(gate_r) * up_r, use_triton=False)
+        out_ref = fake_grouped_matmul([act_q_ref], [w2_ref], group_list_type=group_list_type, group_list=group_list)[0]
+        assert torch.equal(out[:3], out_ref[:3])
+
+    def test_eager_routing_cached_across_gmm1_and_gmm2(self, monkeypatch):
+        monkeypatch.setenv("VLLM_ASCEND_HIF4_ONLINE_DEQUANT", "1")
+        monkeypatch.setenv("VLLM_ASCEND_HIF4_USE_TRITON", "0")
+        method = AscendW4A4HiFPDynamicFusedMoEMethod()
+        gl = torch.tensor([0, 2, 2, 3], dtype=torch.int64)
+        with (
+            patch("vllm_ascend.quantization.methods.w4a4.w4a4_hifp4._is_npu_stream_capturing", return_value=False),
+            patch("torch.nonzero", wraps=torch.nonzero) as spy_nonzero,
+        ):
+            r1 = method._select_active_experts(gl, 0, 4)
+            r2 = method._select_active_experts(gl, 0, 4)
+        assert spy_nonzero.call_count == 1
+        assert r1[2] == 2 and r2[2] == 2
+        assert torch.equal(r1[0], r2[0])
+        assert torch.equal(r1[1], r2[1])

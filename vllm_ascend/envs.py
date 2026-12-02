@@ -98,6 +98,8 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_HIF4_SCALE_LITTLE_ENDIAN": lambda: _bool_env("VLLM_ASCEND_HIF4_SCALE_LITTLE_ENDIAN", True),
     # Enable HiF4 fake quantization on activations for W4A4 simulation (set to 0 for W4A16 ablation).
     "VLLM_ASCEND_HIF4_ACT_QUANT": lambda: _bool_env("VLLM_ASCEND_HIF4_ACT_QUANT", True),
+    # Use fused Ascend Triton kernels for HiF4 active-expert-only weight dequant and activation QDQ.
+    "VLLM_ASCEND_HIF4_USE_TRITON": lambda: _bool_env("VLLM_ASCEND_HIF4_USE_TRITON", True),
 }
 
 # end-env-vars-definition

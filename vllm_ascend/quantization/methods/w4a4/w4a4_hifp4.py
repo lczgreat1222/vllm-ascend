@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 from vllm.config import get_current_vllm_config
 from vllm.logger import logger
+from vllm.triton_utils import HAS_TRITON
 
 import vllm_ascend.envs as envs_ascend
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
@@ -42,14 +43,49 @@ if TYPE_CHECKING:
 _HIF4_BLOCK_SIZE = 64
 _HIF4_SCALE_MIN_EXP = -48
 _HIF4_E6M2_BIAS = 48
+_HIF4_BF16_DIV7 = 0.142578125  # bf16(1/7) = 73 / 512, exact in BF16/FP16/FP32
 _BIT_WEIGHTS_LE = (1, 2, 4, 8, 16, 32, 64, 128)
 _BIT_WEIGHTS_BE = (128, 64, 32, 16, 8, 4, 2, 1)
 # Pre-allocated device caches so ACLGraph capture never triggers H2D aclrtMemcpy
-# and online dequantization replaces ~25 elementwise kernels with 3 tiny L1 LUTs.
+# and online dequantization reuses static workspace / routing buffers across layers.
 _BIT_MASK_CACHE: dict[tuple[torch.device, bool], torch.Tensor] = {}
 _HIF4_BYTE_LUT_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 _E6M2_LUT_CACHE: dict[tuple[torch.device, int, torch.dtype], torch.Tensor] = {}
 _BITS8_LUT_CACHE: dict[tuple[torch.device, bool, torch.dtype], torch.Tensor] = {}
+_HIF4_WEIGHT_SCRATCH_CACHE: dict[torch.device, torch.Tensor] = {}
+_HIF4_ROUTING_BUF_CACHE: dict[tuple[torch.device, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _can_use_triton(device: torch.device, use_triton: bool = True) -> bool:
+    return bool(use_triton and HAS_TRITON and device.type == "npu")
+
+
+def _get_hif4_weight_scratch(device: torch.device, shape: tuple[int, int, int]) -> torch.Tensor:
+    """Return a shared pre-zeroed BF16 scratch view of ``shape`` for online MoE weight decode.
+
+    Allocated once (grown to the largest MoE projection across layers during
+    ``process_weights_after_loading``) so ACLGraph captures allocate zero extra
+    weight buffers across layers and batch sizes, and inactive expert slots
+    never contain uninitialized HBM garbage/NaNs.
+    """
+    needed = shape[0] * shape[1] * shape[2]
+    buf = _HIF4_WEIGHT_SCRATCH_CACHE.get(device)
+    if buf is None or buf.numel() < needed:
+        buf = torch.zeros(needed, dtype=torch.bfloat16, device=device)
+        _HIF4_WEIGHT_SCRATCH_CACHE[device] = buf
+    return buf[:needed].view(shape)
+
+
+def _get_hif4_routing_buffers(device: torch.device, num_experts: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return pre-allocated ``(active_ids[E], meta[2])`` device buffers for Triton routing."""
+    key = (device, num_experts)
+    pair = _HIF4_ROUTING_BUF_CACHE.get(key)
+    if pair is None:
+        active_ids = torch.zeros(num_experts, dtype=torch.int32, device=device)
+        meta = torch.zeros(2, dtype=torch.int64, device=device)
+        pair = (active_ids, meta)
+        _HIF4_ROUTING_BUF_CACHE[key] = pair
+    return pair
 
 
 def _get_bit_masks(device: torch.device, little_endian: bool) -> torch.Tensor:
@@ -139,20 +175,18 @@ def _quantize_hif4_kernel(x: torch.Tensor, qdim: int) -> torch.Tensor:
     max_lv2 = torch.max(max_lv3, dim=qdim - 1, keepdim=True)[0]
     max_lv1 = torch.max(max_lv2, dim=qdim - 2, keepdim=True)[0]
 
-    # div7 = 1/7 allows L2 and L3 to each scale by up to 2x so the largest
+    # div7 = bf16(1/7) allows L2 and L3 to each scale by up to 2x so the largest
     # value lands in [0, 2) after scaling, ready for 3-bit mantissa quant.
-    div7 = torch.ones_like(max_lv1) / 7.0
-    div7 = div7.to(torch.bfloat16).to(x.dtype)
-
     # Keep scale arithmetic in FP32 to avoid FP16 overflow during E6M2 rounding.
-    scale_factor = (max_lv1 * div7).float()
+    scale_factor = (max_lv1 * _HIF4_BF16_DIV7).float()
     min_scale = max(2.0**_HIF4_SCALE_MIN_EXP, torch.finfo(x.dtype).tiny)
     scale_factor = scale_factor.clamp_min(min_scale)
 
     # Round scale_factor to BF16 mantissa (simulate hardware scale pre-rounding).
     e_sf = torch.floor(torch.log2(scale_factor))
-    mant_sf = scale_factor / torch.exp2(e_sf) * 128.0
-    scale_factor = torch.round(mant_sf) / 128.0 * torch.exp2(e_sf)
+    exp2_e = torch.exp2(e_sf)
+    mant_sf = scale_factor / exp2_e * 128.0
+    scale_factor = torch.round(mant_sf) / 128.0 * exp2_e
 
     # Round scale_factor to E6M2 (6-bit exponent with bias 48, 2-bit mantissa).
     e_sf = torch.floor(torch.log2(scale_factor))
@@ -160,24 +194,35 @@ def _quantize_hif4_kernel(x: torch.Tensor, qdim: int) -> torch.Tensor:
 
     # Per-sub-block dynamic 1-bit shifts (Lv2: 1 or 2, Lv3: 1 or 2).
     rec_sf = (1.0 / scale_factor).to(torch.bfloat16).to(x.dtype)
-    scale_lv2 = torch.exp2((torch.clamp(max_lv2 * rec_sf, 0.0, 4.0) / 4.0).floor())
-    scale_lv3 = torch.exp2((torch.clamp(max_lv3 * rec_sf / scale_lv2, 0.0, 2.0) / 2.0).floor())
+    scale_lv2 = ((max_lv2 * rec_sf) >= 4.0).to(x.dtype) + 1.0
+    scale_lv3 = ((max_lv3 * rec_sf / scale_lv2) >= 2.0).to(x.dtype) + 1.0
 
     # 3-bit unsigned mantissa quantization: {0, 0.25, 0.5, ..., 1.75}.
-    mant = x_unsigned / scale_lv2 / scale_lv3 * rec_sf
+    # Lv2 and Lv3 are exact powers of 2 ({1.0, 2.0}), so combining them is bit-exact.
+    scale_lv23 = scale_lv2 * scale_lv3
+    mant = (x_unsigned / scale_lv23) * rec_sf
     mant = torch.floor(mant * (2 ** (man_bits - 1)) + 0.5) / (2 ** (man_bits - 1))
     upper_bound = 2.0 - 2.0 ** (-man_bits + 1)
     mant = torch.clamp_max(mant, max=upper_bound)
 
-    out = sign * mant * scale_lv2 * scale_lv3 * scale_factor
+    out = sign * mant * scale_lv23 * scale_factor
     return out.flatten(qdim - 3, qdim)
 
 
-def quant_dequant_hif4(x: torch.Tensor, quant_type: str = "hifx4", axe: int = -1) -> torch.Tensor:
+def quant_dequant_hif4(
+    x: torch.Tensor,
+    quant_type: str = "hifx4",
+    axe: int = -1,
+    *,
+    valid_rows_ptr: torch.Tensor | None = None,
+    use_triton: bool | None = None,
+) -> torch.Tensor:
     """Simulate a HiF4 quantize-dequantize round trip along ``axe``.
 
     HiF4 uses a three-level scale hierarchy per 64 values (8 x 2 x 4). Non-multiple
     dimensions are zero-padded to 64 and cropped back after fake quantization.
+    On NPU BF16 tensors whose quantized last dimension is a multiple of 64, this
+    dispatches to a single fused persistent Triton kernel.
     """
     del quant_type  # Kept for caller compatibility.
     if x.ndim == 0:
@@ -191,6 +236,19 @@ def quant_dequant_hif4(x: torch.Tensor, quant_type: str = "hifx4", axe: int = -1
 
     axis = axe % x.ndim
     original_size = x.shape[axis]
+    enable_triton = envs_ascend.VLLM_ASCEND_HIF4_USE_TRITON if use_triton is None else use_triton
+    if (
+        enable_triton
+        and _can_use_triton(x.device, enable_triton)
+        and x.dtype == torch.bfloat16
+        and axis == x.ndim - 1
+        and original_size % _HIF4_BLOCK_SIZE == 0
+    ):
+        from vllm_ascend.ops.triton.hif4_dequant import quant_dequant_hif4_triton
+
+        x_contig = x if x.is_contiguous() else x.contiguous()
+        return quant_dequant_hif4_triton(x_contig, valid_rows_ptr=valid_rows_ptr)
+
     x_last = x.movedim(axis, -1) if axis != x.ndim - 1 else x
     padding = (-original_size) % _HIF4_BLOCK_SIZE
     if padding:
@@ -338,6 +396,7 @@ class AscendW4A4HiFPDynamicLinearMethod(AscendLinearScheme):
         self.group_size = _get_hif4_group_size()
         self.little_endian = envs_ascend.VLLM_ASCEND_HIF4_SCALE_LITTLE_ENDIAN
         self.enable_act_quant = envs_ascend.VLLM_ASCEND_HIF4_ACT_QUANT
+        self.use_triton = envs_ascend.VLLM_ASCEND_HIF4_USE_TRITON
 
     @staticmethod
     def get_weight(input_size: int, output_size: int, params_dtype: torch.dtype) -> dict[str, Any]:
@@ -355,7 +414,7 @@ class AscendW4A4HiFPDynamicLinearMethod(AscendLinearScheme):
         bias: torch.Tensor | None = None,
         tp_rank: int | None = 0,
     ) -> torch.Tensor:
-        x_q = quant_dequant_hif4(x) if self.enable_act_quant else x
+        x_q = quant_dequant_hif4(x, use_triton=self.use_triton) if self.enable_act_quant else x
         weight = layer.weight
         if weight.dtype != x_q.dtype:
             weight = weight.to(x_q.dtype)
@@ -381,8 +440,14 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
       - Stores packed ``uint8`` weights and ``float32`` 3-level HiF4 scales in HBM
         when ``online_dequant=True`` (default) so 552B routed experts fit cleanly
         on 8x 98GB Ascend950DT (~35GB vs ~130GB if pre-expanded to BF16).
+      - On Ascend NPU with Triton enabled, permutes packed weights once at load time
+        to byte-major ``[E, IN/2, OUT]`` and decodes ONLY active experts straight
+        into a shared pre-zeroed ``[E, IN, OUT]`` BF16 workspace with static shapes
+        and grids (100% ACLGraph-capturable, zero CPU sync, zero runtime transpose).
       - Applies HiF4 fake quantization to BOTH GMM1 (gate+up) input activations
-        and GMM2 (down) post-activation hidden states via ``apply_moe_mlp`` hooks.
+        (hoisted before ``token_dispatch`` when ``apply_router_weight_on_input`` is
+        False to avoid top-k replication and MC2 padding waste) and GMM2 (down)
+        post-activation hidden states (bounded to valid rows on device).
       - Leaves ``supports_fused_activation`` False so ``_unified_apply_activation``
         handles DeepSeek-V4.1's ``swiglu_limit=10.0`` automatically.
     """
@@ -397,6 +462,10 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
         self.little_endian = envs_ascend.VLLM_ASCEND_HIF4_SCALE_LITTLE_ENDIAN
         self.online_dequant = envs_ascend.VLLM_ASCEND_HIF4_ONLINE_DEQUANT
         self.enable_act_quant = envs_ascend.VLLM_ASCEND_HIF4_ACT_QUANT
+        self.use_triton = envs_ascend.VLLM_ASCEND_HIF4_USE_TRITON
+        self._gmm1_act_prequantized = False
+        self._cached_triton_routing: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None] | None = None
+        self._cached_eager_routing: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, int] | None = None
 
     @staticmethod
     def get_weight(
@@ -428,6 +497,60 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
 
     def get_mlp_weights(self, layer: torch.nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
         return layer.w13_weight, layer.w2_weight
+
+    def _get_triton_active_routing(
+        self,
+        group_list: torch.Tensor | None,
+        group_list_type: int,
+        num_experts: int,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Compute (or reuse within the same layer) device-side ``(active_ids, meta)``."""
+        if group_list is None or not torch.is_tensor(group_list) or group_list.numel() != num_experts:
+            return None, None
+        cached = self._cached_triton_routing
+        if cached is not None and cached[0] is group_list:
+            return cached[1], cached[2]
+
+        from vllm_ascend.ops.triton.hif4_dequant import compute_active_experts_triton
+
+        active_ids_buf, meta_buf = _get_hif4_routing_buffers(group_list.device, num_experts)
+        active_ids, meta = compute_active_experts_triton(
+            group_list,
+            group_list_type,
+            num_experts,
+            active_ids=active_ids_buf,
+            meta=meta_buf,
+        )
+        self._cached_triton_routing = (group_list, active_ids, meta)
+        return active_ids, meta
+
+    def _get_triton_bt_weight(
+        self,
+        weight: torch.Tensor,
+        weight_scale: torch.Tensor,
+        *,
+        out_dtype: torch.dtype,
+        need_trans: bool,
+        active_ids: torch.Tensor | None,
+        meta: torch.Tensor | None,
+    ) -> torch.Tensor:
+        from vllm_ascend.ops.triton.hif4_dequant import dequantize_hif4_bt_triton
+
+        num_experts, half_in, out_dim = weight.shape
+        scratch = _get_hif4_weight_scratch(weight.device, (num_experts, half_in * 2, out_dim))
+        w = dequantize_hif4_bt_triton(
+            weight,
+            weight_scale,
+            little_endian=self.little_endian,
+            active_ids=active_ids,
+            meta=meta,
+            out=scratch,
+        )
+        if out_dtype != w.dtype:
+            w = w.to(out_dtype)
+        if need_trans:
+            w = w.transpose(1, 2).contiguous()
+        return w
 
     def _get_gmm_weight(
         self,
@@ -465,17 +588,20 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
         group_list_type: int,
         num_experts: int,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
-        """Return (active_ids, active_group_list, num_active) for sparse online dequant.
+        """Return (active_ids, active_group_list, num_active) for eager PyTorch fallback.
 
-        During decode with EP=8 (48 local experts/rank) and top-6 routing, typically only
-        2-6 local experts receive tokens. Dequantizing only active experts is bit-exact
-        and cuts online HiF4 weight unpacking work by ~8-20x. Disabled during ACLGraph
-        capture to keep graph shapes static.
+        Disabled during ACLGraph capture to keep fallback graph shapes static;
+        cached per ``group_list`` so ``apply_gmm2`` reuses ``apply_gmm1``'s result
+        without a second CPU-NPU sync.
         """
         if not self.online_dequant or group_list is None or group_list.numel() != num_experts:
             return None, group_list, num_experts
         if _is_npu_stream_capturing():
             return None, group_list, num_experts
+
+        cached = self._cached_eager_routing
+        if cached is not None and cached[0] is group_list:
+            return cached[1], cached[2], cached[3]
 
         if group_list_type == 0:
             counts = torch.diff(group_list, prepend=group_list.new_zeros(1))
@@ -485,24 +611,47 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
         active_ids = torch.nonzero(counts > 0, as_tuple=False).squeeze(-1)
         num_active = int(active_ids.numel())
         if num_active == 0:
-            return active_ids, None, 0
-        if num_active < num_experts:
-            return active_ids, group_list.index_select(0, active_ids), num_active
-        return None, group_list, num_experts
+            result: tuple[torch.Tensor | None, torch.Tensor | None, int] = (active_ids, None, 0)
+        elif num_active < num_experts:
+            result = (active_ids, group_list.index_select(0, active_ids), num_active)
+        else:
+            result = (None, group_list, num_experts)
+
+        self._cached_eager_routing = (group_list, *result)
+        return result
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        use_triton_bt = self.online_dequant and _can_use_triton(layer.w13_weight.device, self.use_triton)
         logger.info_once(
             "HiF4 W4A4 MoE simulation active: group_size=%d, online_dequant=%s, "
-            "scale_little_endian=%s, act_quant=%s",
+            "scale_little_endian=%s, act_quant=%s, use_triton=%s",
             self.group_size,
             self.online_dequant,
             self.little_endian,
             self.enable_act_quant,
+            use_triton_bt,
         )
         if self.online_dequant:
-            # Pre-populate the NPU LUT tensors before ACLGraph capture so
-            # online dequant never triggers a host-to-device memcpy during capture.
+            # Pre-populate the NPU LUT tensors before ACLGraph capture so any fallback
+            # never triggers a host-to-device memcpy during capture.
             _prepopulate_hif4_luts(layer.w13_weight.device, self.little_endian)
+            if use_triton_bt:
+                if not getattr(layer, "_hif4_byte_major", False):
+                    # One-off load-time permute: [E, OUT, IN/2] -> [E, IN/2, OUT] and
+                    # [E, OUT, IN/64] -> [E, IN/64, OUT]. Zero extra resident memory and
+                    # lets the Triton kernel emit contiguous [E, IN, OUT] directly.
+                    layer.w13_weight.data = layer.w13_weight.data.permute(0, 2, 1).contiguous()
+                    layer.w2_weight.data = layer.w2_weight.data.permute(0, 2, 1).contiguous()
+                    layer.w13_weight_scale.data = layer.w13_weight_scale.data.permute(0, 2, 1).contiguous()
+                    layer.w2_weight_scale.data = layer.w2_weight_scale.data.permute(0, 2, 1).contiguous()
+                    layer._hif4_byte_major = True
+                # Pre-size shared scratch & routing buffers before ACLGraph capture so
+                # data_ptr stays stable and graph pools allocate zero weight scratch.
+                w13_e, w13_half_in, w13_out = layer.w13_weight.shape
+                w2_e, w2_half_in, w2_out = layer.w2_weight.shape
+                _get_hif4_weight_scratch(layer.w13_weight.device, (w13_e, w13_half_in * 2, w13_out))
+                _get_hif4_weight_scratch(layer.w2_weight.device, (w2_e, w2_half_in * 2, w2_out))
+                _get_hif4_routing_buffers(layer.w13_weight.device, w13_e)
             # Keep packed uint8 weights and FP32 scales in HBM to avoid OOM on
             # 552B-class MoE models; dequantize per layer inside apply_gmm1/2.
             return
@@ -554,28 +703,80 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
         if getattr(layer, "swigluoai_uninterleave", False):
             activation = "swigluoai_uninterleave"
 
+        # Hoist GMM1 HiF4 activation fake-quantization BEFORE token_dispatch whenever
+        # router weights are not applied on the input: QuantType.NONE dispatch leaves
+        # token vectors unmodified, so quantizing x once here is bit-identical and
+        # cuts GMM1 QDQ work by top_k (6-8x) and MC2 padding capacity (up to 64x).
+        pre_quant_gmm1 = self.enable_act_quant and not getattr(layer, "apply_router_weight_on_input", False)
+        x_in = quant_dequant_hif4(x, use_triton=self.use_triton) if pre_quant_gmm1 else x
+
         moe_comm_method = _EXTRA_CTX.moe_comm_method
-        return moe_comm_method.fused_experts(
-            fused_experts_input=build_fused_experts_input(
-                hidden_states=x,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                layer=layer,
-                quant_type=QuantType.NONE,
-                expert_map=layer.ascend_expert_map,
-                global_redundant_expert_num=layer.global_redundant_expert_num,
-                mc2_mask=layer.ascend_mc2_mask,
-                apply_router_weight_on_input=layer.apply_router_weight_on_input,
-                pertoken_scale=layer.ascend_pertoken_scale,
-                activation=activation,
-            ),
-            quant_method=self,
-        )
+        self._gmm1_act_prequantized = pre_quant_gmm1
+        self._cached_triton_routing = None
+        self._cached_eager_routing = None
+        try:
+            return moe_comm_method.fused_experts(
+                fused_experts_input=build_fused_experts_input(
+                    hidden_states=x_in,
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    layer=layer,
+                    quant_type=QuantType.NONE,
+                    expert_map=layer.ascend_expert_map,
+                    global_redundant_expert_num=layer.global_redundant_expert_num,
+                    mc2_mask=layer.ascend_mc2_mask,
+                    apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                    pertoken_scale=layer.ascend_pertoken_scale,
+                    activation=activation,
+                ),
+                quant_method=self,
+            )
+        finally:
+            self._gmm1_act_prequantized = False
+            self._cached_triton_routing = None
+            self._cached_eager_routing = None
 
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
         layer = mlp_compute_input.layer
         assert layer is not None
         hidden_states = mlp_compute_input.hidden_states
+        w1_bias = getattr(layer, "w13_bias", None)
+
+        if self.online_dequant and getattr(layer, "_hif4_byte_major", False):
+            group_list = mlp_compute_input.group_list
+            if hidden_states.shape[0] == 0 or (group_list is not None and group_list.numel() == 0):
+                out_dim = layer.w13_weight.shape[1] * 2 if mlp_compute_input.need_trans else layer.w13_weight.shape[2]
+                return hidden_states.new_zeros((0, out_dim))
+
+            active_ids, meta = self._get_triton_active_routing(
+                group_list,
+                mlp_compute_input.group_list_type,
+                layer.w13_weight.shape[0],
+            )
+            if self.enable_act_quant and not self._gmm1_act_prequantized:
+                valid_rows_ptr = meta[1:2] if meta is not None else None
+                x_q = quant_dequant_hif4(hidden_states, valid_rows_ptr=valid_rows_ptr, use_triton=self.use_triton)
+            else:
+                x_q = hidden_states
+            w1 = self._get_triton_bt_weight(
+                layer.w13_weight,
+                layer.w13_weight_scale,
+                out_dtype=x_q.dtype,
+                need_trans=mlp_compute_input.need_trans,
+                active_ids=active_ids,
+                meta=meta,
+            )
+            # Use split_item=3 (single concatenated input & output tensor) for A5 ACLGraph MC2 correctness.
+            return torch_npu.npu_grouped_matmul(
+                x=[x_q],
+                weight=[w1],
+                bias=[w1_bias.to(dtype=torch.float32)] if w1_bias is not None else None,
+                split_item=3,
+                group_list_type=mlp_compute_input.group_list_type,
+                group_type=0,
+                group_list=group_list,
+            )[0]
+
         active_ids, active_group_list, num_active = self._select_active_experts(
             mlp_compute_input.group_list,
             mlp_compute_input.group_list_type,
@@ -585,7 +786,10 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
             out_dim = layer.w13_weight.shape[2] * 2 if mlp_compute_input.need_trans else layer.w13_weight.shape[1]
             return hidden_states.new_zeros((hidden_states.shape[0], out_dim))
 
-        x_q = quant_dequant_hif4(hidden_states) if self.enable_act_quant else hidden_states
+        if self.enable_act_quant and not self._gmm1_act_prequantized:
+            x_q = quant_dequant_hif4(hidden_states, use_triton=self.use_triton)
+        else:
+            x_q = hidden_states
         w1 = self._get_gmm_weight(
             layer.w13_weight,
             getattr(layer, "w13_weight_scale", None),
@@ -593,12 +797,8 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
             need_trans=mlp_compute_input.need_trans,
             active_ids=active_ids,
         )
-        w1_bias = getattr(layer, "w13_bias", None)
         if w1_bias is not None and active_ids is not None:
             w1_bias = w1_bias.index_select(0, active_ids)
-        # Use split_item=3 (single concatenated input & output tensor): with
-        # split_item=2 + group_list_type=0 (MC2 cumsum) + online-dequantized
-        # transposed weight views, NPUGraph replay corrupts GMM output on A5.
         gate_up_out = torch_npu.npu_grouped_matmul(
             x=[x_q],
             weight=[w1],
@@ -617,7 +817,15 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
         if mlp_compute_input.topk_scales is not None:
             hidden_states = hidden_states * mlp_compute_input.topk_scales
         if self.enable_act_quant:
-            hidden_states = quant_dequant_hif4(hidden_states)
+            valid_rows_ptr = None
+            cached = self._cached_triton_routing
+            if cached is not None and cached[0] is mlp_compute_input.group_list and cached[2] is not None:
+                valid_rows_ptr = cached[2][1:2]
+            hidden_states = quant_dequant_hif4(
+                hidden_states,
+                valid_rows_ptr=valid_rows_ptr,
+                use_triton=self.use_triton,
+            )
         return hidden_states, None
 
     def apply_gmm2(
@@ -626,6 +834,37 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
         del act_out_scale
         layer = mlp_compute_input.layer
         assert layer is not None
+        w2_bias = getattr(layer, "w2_bias", None)
+
+        if self.online_dequant and getattr(layer, "_hif4_byte_major", False):
+            group_list = mlp_compute_input.group_list
+            if hidden_states.shape[0] == 0 or (group_list is not None and group_list.numel() == 0):
+                out_dim = layer.w2_weight.shape[1] * 2 if mlp_compute_input.need_trans else layer.w2_weight.shape[2]
+                return hidden_states.new_zeros((0, out_dim))
+
+            active_ids, meta = self._get_triton_active_routing(
+                group_list,
+                mlp_compute_input.group_list_type,
+                layer.w2_weight.shape[0],
+            )
+            w2 = self._get_triton_bt_weight(
+                layer.w2_weight,
+                layer.w2_weight_scale,
+                out_dtype=hidden_states.dtype,
+                need_trans=mlp_compute_input.need_trans,
+                active_ids=active_ids,
+                meta=meta,
+            )
+            return torch_npu.npu_grouped_matmul(
+                x=[hidden_states],
+                weight=[w2],
+                bias=[w2_bias.to(dtype=torch.float32)] if w2_bias is not None else None,
+                split_item=3,
+                group_list_type=mlp_compute_input.group_list_type,
+                group_type=0,
+                group_list=group_list,
+            )[0]
+
         active_ids, active_group_list, num_active = self._select_active_experts(
             mlp_compute_input.group_list,
             mlp_compute_input.group_list_type,
@@ -642,7 +881,6 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
             need_trans=mlp_compute_input.need_trans,
             active_ids=active_ids,
         )
-        w2_bias = getattr(layer, "w2_bias", None)
         if w2_bias is not None and active_ids is not None:
             w2_bias = w2_bias.index_select(0, active_ids)
         out = torch_npu.npu_grouped_matmul(
