@@ -334,3 +334,109 @@ class TestAscendW4A4HiFPDynamicFusedMoEMethod:
         ):
             qm_linear = cfg.get_quant_method(linear_layer, "model.layers.0.mlp.shared_experts.gate_up_proj")
             assert isinstance(qm_linear.quant_method, AscendW8A8MXFP8DSDynamicLinearMethod)
+
+    @pytest.mark.parametrize("group_list_type", [0, 1])
+    def test_sparse_active_expert_online_dequant_bit_exact(self, monkeypatch, group_list_type):
+        torch.manual_seed(99)
+        num_experts, hidden, inter = 6, 128, 64
+        counts = [0, 2, 0, 0, 1, 0]  # Only 2 of 6 experts active, 3 valid tokens
+        m_buf = 6  # Simulate padded MC2 buffer > valid tokens (3)
+
+        w13_packed = torch.randint(0, 256, (num_experts, 2 * inter, hidden // 2), dtype=torch.uint8)
+        w2_packed = torch.randint(0, 256, (num_experts, hidden, inter // 2), dtype=torch.uint8)
+
+        def _rand_scales(shape):
+            f_u8 = (torch.randint(40, 50, shape, dtype=torch.int32) << 2) | torch.randint(0, 4, shape, dtype=torch.int32)
+            l2 = torch.randint(0, 256, shape, dtype=torch.int32)
+            l3 = torch.randint(0, 65536, shape, dtype=torch.int32)
+            return ((l3 << 16) | (l2 << 8) | f_u8).view(torch.float32)
+
+        w13_scale = _rand_scales((num_experts, 2 * inter, hidden // 64))
+        w2_scale = _rand_scales((num_experts, hidden, inter // 64))
+        x = torch.randn(m_buf, hidden, dtype=torch.bfloat16)
+        group_list = (
+            torch.tensor(counts, dtype=torch.int64).cumsum(0)
+            if group_list_type == 0
+            else torch.tensor(counts, dtype=torch.int64)
+        )
+
+        seen_weight_experts = []
+
+        def fake_grouped_matmul(x, weight, bias=None, split_item=3, group_list_type=0, group_type=0, group_list=None):
+            x_in = x[0]
+            w_in = weight[0]  # (E_passed, K, N)
+            seen_weight_experts.append(w_in.shape[0])
+            out = x_in.new_zeros((x_in.shape[0], w_in.shape[2]))
+            gl = group_list.tolist()
+            prev = 0
+            for e, val in enumerate(gl):
+                end = val if group_list_type == 0 else prev + val
+                if end > prev:
+                    out[prev:end] = torch.matmul(x_in[prev:end], w_in[e])
+                prev = end
+            return [out]
+
+        fake_npu = SimpleNamespace(npu_grouped_matmul=fake_grouped_matmul)
+
+        def run(online_dequant: bool):
+            seen_weight_experts.clear()
+            monkeypatch.setenv("VLLM_ASCEND_HIF4_ONLINE_DEQUANT", "1" if online_dequant else "0")
+            monkeypatch.setenv("VLLM_ASCEND_HIF4_SCALE_LITTLE_ENDIAN", "1")
+            monkeypatch.setenv("VLLM_ASCEND_HIF4_ACT_QUANT", "1")
+            method = AscendW4A4HiFPDynamicFusedMoEMethod()
+            layer = torch.nn.Module()
+            layer.w13_weight = torch.nn.Parameter(w13_packed.clone(), requires_grad=False)
+            layer.w2_weight = torch.nn.Parameter(w2_packed.clone(), requires_grad=False)
+            layer.w13_weight_scale = torch.nn.Parameter(w13_scale.clone(), requires_grad=False)
+            layer.w2_weight_scale = torch.nn.Parameter(w2_scale.clone(), requires_grad=False)
+            with patch("vllm_ascend.quantization.methods.w4a4.w4a4_hifp4.maybe_trans_nz", side_effect=lambda t: t):
+                method.process_weights_after_loading(layer)
+            mlp_in = SimpleNamespace(
+                layer=layer,
+                hidden_states=x.clone(),
+                group_list=group_list,
+                group_list_type=group_list_type,
+                need_trans=False,
+                topk_scales=None,
+            )
+            with (
+                patch("vllm_ascend.quantization.methods.w4a4.w4a4_hifp4.torch_npu", fake_npu),
+                patch("vllm_ascend.quantization.methods.w4a4.w4a4_hifp4._is_npu_stream_capturing", return_value=False),
+            ):
+                g1 = method.apply_gmm1(mlp_in)
+                gate, up = g1.chunk(2, dim=-1)
+                act = torch.nn.functional.silu(gate) * up
+                act_q, scale = method.apply_act_quant(mlp_in, act)
+                out = method.apply_gmm2(mlp_in, act_q, scale)
+            return out, list(seen_weight_experts)
+
+        out_online, experts_online = run(online_dequant=True)
+        out_pre, experts_pre = run(online_dequant=False)
+        assert experts_online == [2, 2]
+        assert experts_pre == [6, 6]
+        assert torch.equal(out_online[:3], out_pre[:3])
+
+    def test_zero_active_experts_short_circuits_online_dequant(self, monkeypatch):
+        monkeypatch.setenv("VLLM_ASCEND_HIF4_ONLINE_DEQUANT", "1")
+        method = AscendW4A4HiFPDynamicFusedMoEMethod()
+        layer = torch.nn.Module()
+        layer.w13_weight = torch.nn.Parameter(torch.zeros((4, 128, 32), dtype=torch.uint8), requires_grad=False)
+        layer.w2_weight = torch.nn.Parameter(torch.zeros((4, 64, 32), dtype=torch.uint8), requires_grad=False)
+        layer.w13_weight_scale = torch.nn.Parameter(torch.zeros((4, 128, 1), dtype=torch.float32), requires_grad=False)
+        layer.w2_weight_scale = torch.nn.Parameter(torch.zeros((4, 64, 1), dtype=torch.float32), requires_grad=False)
+
+        x = torch.randn(4, 64, dtype=torch.bfloat16)
+        zero_gl = torch.zeros(4, dtype=torch.int64)
+        mlp_in = SimpleNamespace(
+            layer=layer, hidden_states=x, group_list=zero_gl, group_list_type=0, need_trans=False, topk_scales=None
+        )
+        fake_npu = MagicMock()
+        with (
+            patch("vllm_ascend.quantization.methods.w4a4.w4a4_hifp4.torch_npu", fake_npu),
+            patch("vllm_ascend.quantization.methods.w4a4.w4a4_hifp4._is_npu_stream_capturing", return_value=False),
+        ):
+            g1 = method.apply_gmm1(mlp_in)
+            g2 = method.apply_gmm2(mlp_in, torch.zeros(4, 64, dtype=torch.bfloat16), None)
+        assert g1.shape == (4, 128) and torch.equal(g1, torch.zeros_like(g1))
+        assert g2.shape == (4, 64) and torch.equal(g2, torch.zeros_like(g2))
+        fake_npu.npu_grouped_matmul.assert_not_called()

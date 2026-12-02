@@ -44,8 +44,12 @@ _HIF4_SCALE_MIN_EXP = -48
 _HIF4_E6M2_BIAS = 48
 _BIT_WEIGHTS_LE = (1, 2, 4, 8, 16, 32, 64, 128)
 _BIT_WEIGHTS_BE = (128, 64, 32, 16, 8, 4, 2, 1)
-# Pre-allocated device bit-mask cache so ACLGraph capture never triggers H2D aclrtMemcpy.
+# Pre-allocated device caches so ACLGraph capture never triggers H2D aclrtMemcpy
+# and online dequantization replaces ~25 elementwise kernels with 3 tiny L1 LUTs.
 _BIT_MASK_CACHE: dict[tuple[torch.device, bool], torch.Tensor] = {}
+_HIF4_BYTE_LUT_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_E6M2_LUT_CACHE: dict[tuple[torch.device, int, torch.dtype], torch.Tensor] = {}
+_BITS8_LUT_CACHE: dict[tuple[torch.device, bool, torch.dtype], torch.Tensor] = {}
 
 
 def _get_bit_masks(device: torch.device, little_endian: bool) -> torch.Tensor:
@@ -56,6 +60,68 @@ def _get_bit_masks(device: torch.device, little_endian: bool) -> torch.Tensor:
         masks = torch.tensor(bit_weights, dtype=torch.uint8, device=device)
         _BIT_MASK_CACHE[key] = masks
     return masks
+
+
+def _get_hif4_byte_lut(device: torch.device, out_dtype: torch.dtype) -> torch.Tensor:
+    """Return cached [256, 2] LUT mapping each packed uint8 byte -> (low_val, high_val)."""
+    key = (device, out_dtype)
+    lut = _HIF4_BYTE_LUT_CACHE.get(key)
+    if lut is None:
+        vals = torch.arange(256, dtype=torch.int32)
+        low_nib = vals & 0x0F
+        low_sign = 1.0 - 2.0 * ((low_nib >> 3) & 0x01).to(out_dtype)
+        low_val = (low_nib & 0x07).to(out_dtype) * 0.25 * low_sign
+
+        high_nib = (vals >> 4) & 0x0F
+        high_sign = 1.0 - 2.0 * ((high_nib >> 3) & 0x01).to(out_dtype)
+        high_val = (high_nib & 0x07).to(out_dtype) * 0.25 * high_sign
+
+        lut = torch.stack((low_val, high_val), dim=-1).to(device=device).contiguous()
+        _HIF4_BYTE_LUT_CACHE[key] = lut
+    return lut
+
+
+def _get_e6m2_lut(device: torch.device, bias: int, out_dtype: torch.dtype) -> torch.Tensor:
+    """Return cached [256, 1] LUT mapping each unsigned E6M2 byte -> base scale."""
+    key = (device, bias, out_dtype)
+    lut = _E6M2_LUT_CACHE.get(key)
+    if lut is None:
+        vals = torch.arange(256, dtype=torch.int32)
+        exp = ((vals >> 2) & 0x3F).to(torch.float32) - bias
+        mant = (vals & 0x03).to(torch.float32) * 0.25 + 1.0
+        lut = (mant * torch.exp2(exp)).to(out_dtype).unsqueeze(-1).to(device=device).contiguous()
+        _E6M2_LUT_CACHE[key] = lut
+    return lut
+
+
+def _get_bits8_lut(device: torch.device, little_endian: bool, out_dtype: torch.dtype) -> torch.Tensor:
+    """Return cached [256, 8] LUT mapping each uint8 byte -> 8 scale factors in {1.0, 2.0}."""
+    key = (device, little_endian, out_dtype)
+    lut = _BITS8_LUT_CACHE.get(key)
+    if lut is None:
+        vals = torch.arange(256, dtype=torch.uint8)
+        bit_weights = _BIT_WEIGHTS_LE if little_endian else _BIT_WEIGHTS_BE
+        masks = torch.tensor(bit_weights, dtype=torch.uint8)
+        lut = (vals.unsqueeze(-1).bitwise_and(masks).ne(0).to(out_dtype) + 1.0).to(device=device).contiguous()
+        _BITS8_LUT_CACHE[key] = lut
+    return lut
+
+
+def _prepopulate_hif4_luts(device: torch.device, little_endian: bool, out_dtype: torch.dtype = torch.bfloat16) -> None:
+    """Pre-allocate all device LUTs before ACLGraph capture."""
+    _get_bit_masks(device, little_endian)
+    _get_hif4_byte_lut(device, out_dtype)
+    _get_e6m2_lut(device, _HIF4_E6M2_BIAS, out_dtype)
+    _get_bits8_lut(device, little_endian, out_dtype)
+
+
+def _is_npu_stream_capturing() -> bool:
+    if torch_npu is None:
+        return False
+    try:
+        return bool(torch.npu.is_current_stream_capturing())
+    except Exception:
+        return False
 
 
 def _quantize_hif4_kernel(x: torch.Tensor, qdim: int) -> torch.Tensor:
@@ -143,10 +209,9 @@ def _unpack_uint8_to_bits_graph(
     little_endian: bool = True,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Unpack each uint8 byte into 8 scale factors in {1.0, 2.0} (ACLGraph-safe)."""
-    masks = _get_bit_masks(u8_tensor.device, little_endian)
-    bits = u8_tensor.unsqueeze(-1).bitwise_and(masks).ne(0)
-    return bits.to(out_dtype) + 1.0
+    """Unpack each uint8 byte into 8 scale factors in {1.0, 2.0} via a 256x8 L1 LUT."""
+    lut = _get_bits8_lut(u8_tensor.device, little_endian, out_dtype)
+    return F.embedding(u8_tensor.to(torch.int32), lut)
 
 
 def _decode_e6m2_bits_graph(
@@ -154,10 +219,9 @@ def _decode_e6m2_bits_graph(
     bias: int = _HIF4_E6M2_BIAS,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """Decode unsigned E6M2 byte into floating-point base scale."""
-    exp = ((f_u8 >> 2) & 0x3F).to(torch.float32) - bias
-    mant = (f_u8 & 0x03).to(torch.float32) * 0.25 + 1.0
-    return (mant * torch.exp2(exp)).to(out_dtype)
+    """Decode unsigned E6M2 byte into floating-point base scale via a 256x1 L1 LUT."""
+    lut = _get_e6m2_lut(f_u8.device, bias, out_dtype)
+    return F.embedding(f_u8.to(torch.int32), lut).squeeze(-1)
 
 
 def unpack_dynamic_hif4_tensor(
@@ -175,20 +239,10 @@ def unpack_dynamic_hif4_tensor(
     packed_u8 = packed_tensor.view(torch.uint8) if packed_tensor.dtype == torch.int8 else packed_tensor.to(torch.uint8)
 
     # Low nibble -> even indices, high nibble -> odd indices.
-    # Use torch.stack + reshape instead of strided in-place slice writes
-    # (result[..., 0::2] = ...) which corrupt ACLGraph/NPUGraph replay when
-    # combined with online transpose views and temporary buffer release.
-    low_nib = packed_u8 & 0x0F
-    low_sign = 1.0 - 2.0 * ((low_nib >> 3) & 0x01).to(out_dtype)
-    low_abs = (low_nib & 0x07).to(out_dtype) * 0.25
-    low_val = low_abs * low_sign
-
-    high_nib = (packed_u8 >> 4) & 0x0F
-    high_sign = 1.0 - 2.0 * ((high_nib >> 3) & 0x01).to(out_dtype)
-    high_abs = (high_nib & 0x07).to(out_dtype) * 0.25
-    high_val = high_abs * high_sign
-
-    return torch.stack((low_val, high_val), dim=-1).reshape(target_shape)
+    # Single 256x2 L1 LUT gather replaces 11 bitwise/shift/float/stack kernels
+    # while remaining bit-exact and ACLGraph-safe.
+    lut = _get_hif4_byte_lut(packed_u8.device, out_dtype)
+    return F.embedding(packed_u8.to(torch.int32), lut).reshape(target_shape)
 
 
 def unpack_hif4_scale_from_fp32_graph(
@@ -215,44 +269,35 @@ def unpack_hif4_scale_from_fp32_graph(
           bits [8:16]  = Lv3 high byte (MSB first)
     """
     weight_ori = weight.shape
-    weight_unflat = weight.to(out_dtype).unflatten(-1, (-1, 8, 2, 4))
+    weight_unflat = (weight if weight.dtype == out_dtype else weight.to(out_dtype)).unflatten(-1, (-1, 8, 2, 4))
 
     leading_shape = packed_scale_fp32.shape[:-1]
     num_groups = packed_scale_fp32.shape[-1]
-    packed_int32 = packed_scale_fp32.view(torch.int32)
+    # Zero-shift byte view on little-endian CPU/NPU: splits each 32-bit scale word into 4 uint8 bytes.
+    bytes_u8 = packed_scale_fp32.contiguous().view(torch.uint8).reshape(*leading_shape, num_groups, 4)
 
     if little_endian:
-        f_u8 = (packed_int32 & 0xFF).to(torch.uint8)
-        l2_u8 = ((packed_int32 >> 8) & 0xFF).to(torch.uint8)
-        l3_u8 = torch.stack(
-            (
-                ((packed_int32 >> 16) & 0xFF).to(torch.uint8),
-                ((packed_int32 >> 24) & 0xFF).to(torch.uint8),
-            ),
-            dim=-1,
-        )
+        f_u8 = bytes_u8[..., 0]
+        l2_u8 = bytes_u8[..., 1]
+        l3_u8 = bytes_u8[..., 2:4]
     else:
-        f_u8 = ((packed_int32 >> 24) & 0xFF).to(torch.uint8)
-        l2_u8 = ((packed_int32 >> 16) & 0xFF).to(torch.uint8)
-        l3_u8 = torch.stack(
-            (
-                (packed_int32 & 0xFF).to(torch.uint8),
-                ((packed_int32 >> 8) & 0xFF).to(torch.uint8),
-            ),
-            dim=-1,
-        )
-    del packed_int32
+        f_u8 = bytes_u8[..., 3]
+        l2_u8 = bytes_u8[..., 2]
+        l3_u8 = bytes_u8[..., 0:2]
 
     scale_factor = _decode_e6m2_bits_graph(f_u8, bias=bias, out_dtype=out_dtype)
     scale_lv2 = _unpack_uint8_to_bits_graph(l2_u8, little_endian=little_endian, out_dtype=out_dtype)
     scale_lv3 = _unpack_uint8_to_bits_graph(l3_u8, little_endian=little_endian, out_dtype=out_dtype)
-    del f_u8, l2_u8, l3_u8
+    del f_u8, l2_u8, l3_u8, bytes_u8
 
     scale_factor = scale_factor.reshape(*leading_shape, num_groups, 1, 1, 1)
     scale_lv2 = scale_lv2.reshape(*leading_shape, num_groups, 8, 1, 1)
     scale_lv3 = scale_lv3.reshape(*leading_shape, num_groups, 8, 2, 1)
 
-    recovered = weight_unflat * scale_factor * scale_lv2 * scale_lv3
+    # Combine the 3-level scale hierarchy at 1/4th weight size first (Lv2/Lv3 are exact powers of 2: {1.0, 2.0})
+    # so only a single full-size multiply touches weight_unflat.
+    combined_scale = scale_factor * scale_lv2 * scale_lv3
+    recovered = weight_unflat * combined_scale
     return recovered.reshape(weight_ori)
 
 
@@ -391,9 +436,13 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
         *,
         out_dtype: torch.dtype,
         need_trans: bool,
+        active_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.online_dequant:
             assert weight_scale is not None, "HiF4 online dequantization requires packed FP32 weight_scale"
+            if active_ids is not None:
+                weight = weight.index_select(0, active_ids)
+                weight_scale = weight_scale.index_select(0, active_ids)
             w = dequantize_hif4_weight(
                 weight,
                 weight_scale,
@@ -404,9 +453,42 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
             w = w.transpose(1, 2)
         else:
             w = weight if weight.dtype == out_dtype else weight.to(out_dtype)
+            if active_ids is not None:
+                w = w.index_select(0, active_ids)
         if need_trans:
             w = w.transpose(1, 2)
         return w
+
+    def _select_active_experts(
+        self,
+        group_list: torch.Tensor | None,
+        group_list_type: int,
+        num_experts: int,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
+        """Return (active_ids, active_group_list, num_active) for sparse online dequant.
+
+        During decode with EP=8 (48 local experts/rank) and top-6 routing, typically only
+        2-6 local experts receive tokens. Dequantizing only active experts is bit-exact
+        and cuts online HiF4 weight unpacking work by ~8-20x. Disabled during ACLGraph
+        capture to keep graph shapes static.
+        """
+        if not self.online_dequant or group_list is None or group_list.numel() != num_experts:
+            return None, group_list, num_experts
+        if _is_npu_stream_capturing():
+            return None, group_list, num_experts
+
+        if group_list_type == 0:
+            counts = torch.diff(group_list, prepend=group_list.new_zeros(1))
+        else:
+            counts = group_list
+
+        active_ids = torch.nonzero(counts > 0, as_tuple=False).squeeze(-1)
+        num_active = int(active_ids.numel())
+        if num_active == 0:
+            return active_ids, None, 0
+        if num_active < num_experts:
+            return active_ids, group_list.index_select(0, active_ids), num_active
+        return None, group_list, num_experts
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         logger.info_once(
@@ -418,9 +500,9 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
             self.enable_act_quant,
         )
         if self.online_dequant:
-            # Pre-populate the NPU bit-mask tensor before ACLGraph capture so
+            # Pre-populate the NPU LUT tensors before ACLGraph capture so
             # online dequant never triggers a host-to-device memcpy during capture.
-            _get_bit_masks(layer.w13_weight.device, self.little_endian)
+            _prepopulate_hif4_luts(layer.w13_weight.device, self.little_endian)
             # Keep packed uint8 weights and FP32 scales in HBM to avoid OOM on
             # 552B-class MoE models; dequantize per layer inside apply_gmm1/2.
             return
@@ -494,14 +576,26 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
         layer = mlp_compute_input.layer
         assert layer is not None
         hidden_states = mlp_compute_input.hidden_states
+        active_ids, active_group_list, num_active = self._select_active_experts(
+            mlp_compute_input.group_list,
+            mlp_compute_input.group_list_type,
+            layer.w13_weight.shape[0],
+        )
+        if num_active == 0:
+            out_dim = layer.w13_weight.shape[2] * 2 if mlp_compute_input.need_trans else layer.w13_weight.shape[1]
+            return hidden_states.new_zeros((hidden_states.shape[0], out_dim))
+
         x_q = quant_dequant_hif4(hidden_states) if self.enable_act_quant else hidden_states
         w1 = self._get_gmm_weight(
             layer.w13_weight,
             getattr(layer, "w13_weight_scale", None),
             out_dtype=x_q.dtype,
             need_trans=mlp_compute_input.need_trans,
+            active_ids=active_ids,
         )
         w1_bias = getattr(layer, "w13_bias", None)
+        if w1_bias is not None and active_ids is not None:
+            w1_bias = w1_bias.index_select(0, active_ids)
         # Use split_item=3 (single concatenated input & output tensor): with
         # split_item=2 + group_list_type=0 (MC2 cumsum) + online-dequantized
         # transposed weight views, NPUGraph replay corrupts GMM output on A5.
@@ -512,7 +606,7 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
             split_item=3,
             group_list_type=mlp_compute_input.group_list_type,
             group_type=0,
-            group_list=mlp_compute_input.group_list,
+            group_list=active_group_list,
         )[0]
         del w1
         return gate_up_out
@@ -532,13 +626,25 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
         del act_out_scale
         layer = mlp_compute_input.layer
         assert layer is not None
+        active_ids, active_group_list, num_active = self._select_active_experts(
+            mlp_compute_input.group_list,
+            mlp_compute_input.group_list_type,
+            layer.w2_weight.shape[0],
+        )
+        if num_active == 0:
+            out_dim = layer.w2_weight.shape[2] * 2 if mlp_compute_input.need_trans else layer.w2_weight.shape[1]
+            return hidden_states.new_zeros((hidden_states.shape[0], out_dim))
+
         w2 = self._get_gmm_weight(
             layer.w2_weight,
             getattr(layer, "w2_weight_scale", None),
             out_dtype=hidden_states.dtype,
             need_trans=mlp_compute_input.need_trans,
+            active_ids=active_ids,
         )
         w2_bias = getattr(layer, "w2_bias", None)
+        if w2_bias is not None and active_ids is not None:
+            w2_bias = w2_bias.index_select(0, active_ids)
         out = torch_npu.npu_grouped_matmul(
             x=[hidden_states],
             weight=[w2],
@@ -546,7 +652,7 @@ class AscendW4A4HiFPDynamicFusedMoEMethod(AscendMoEScheme):
             split_item=3,
             group_list_type=mlp_compute_input.group_list_type,
             group_type=0,
-            group_list=mlp_compute_input.group_list,
+            group_list=active_group_list,
         )[0]
         del w2
         return out
