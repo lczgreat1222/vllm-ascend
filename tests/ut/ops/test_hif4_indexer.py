@@ -14,9 +14,16 @@ from vllm_ascend.ops.triton.hif4_indexer import (
     run_hif4_bf16_indexer,
     write_hif4_bf16_indexer_cache,
 )
+from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.quantization.methods.w4a4.w4a4_hifp4 import quant_dequant_hif4
 
 _HAS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _init_triton_device_props():
+    if _HAS_NPU:
+        init_device_properties_triton()
 
 
 def _make_strided_bf16_cache(num_blocks: int, block_size: int, head_dim: int, extra_elems: int, device):
