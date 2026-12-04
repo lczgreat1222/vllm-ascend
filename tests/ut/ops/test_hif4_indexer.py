@@ -186,7 +186,7 @@ def test_run_hif4_bf16_indexer_npu_exact(compress_ratio, q_lens, start_positions
     )
 
     indices_out = torch.full((total_q, topk), -1, dtype=torch.int32, device=device)
-    lengths_out = torch.zeros((total_q,), dtype=torch.int32, device=device)
+    lengths_out = torch.zeros((total_q, 1), dtype=torch.int32, device=device)
     selected, _ = run_hif4_bf16_indexer(
         q,
         w,
@@ -204,7 +204,7 @@ def test_run_hif4_bf16_indexer_npu_exact(compress_ratio, q_lens, start_positions
     ref_sets, ref_lens = _pytorch_ref_indexer_topk(
         q_qdq, k_flat_qdq, w.to(torch.bfloat16), qsl, pos_list, compress_ratio, topk
     )
-    assert lengths_out.cpu().tolist() == ref_lens
+    assert lengths_out.squeeze(-1).cpu().tolist() == ref_lens
     for tok in range(total_q):
         expected_len = ref_lens[tok]
         got_row = selected[tok].cpu().tolist()
@@ -241,7 +241,7 @@ def test_run_hif4_bf16_indexer_npugraph():
     ak_buf = torch.tensor([128, 128, 128, 0], dtype=torch.int32, device=device)
     bt_buf = torch.tensor([[0, 1], [2, 3], [4, 5], [0, 0]], dtype=torch.int32, device=device)
     idx_out_buf = torch.full((B, topk), -1, dtype=torch.int32, device=device)
-    len_out_buf = torch.zeros((B,), dtype=torch.int32, device=device)
+    len_out_buf = torch.zeros((B, 1), dtype=torch.int32, device=device)
     meta = SimpleNamespace(
         query_start_loc=qsl_buf,
         query_start_loc_cpu=None,
@@ -291,4 +291,4 @@ def test_run_hif4_bf16_indexer_npugraph():
     torch.npu.synchronize()
     assert torch.equal(graph_idx, idx_out_buf)
     assert torch.equal(graph_len, len_out_buf)
-    assert graph_len.cpu().tolist() == [topk, topk, topk, 0]
+    assert graph_len.squeeze(-1).cpu().tolist() == [topk, topk, topk, 0]
