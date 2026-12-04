@@ -11,6 +11,7 @@ from torch import nn
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 
+from vllm_ascend import envs as envs_ascend
 from vllm_ascend.attention.dsa_v41 import (
     DeepseekV41CacheLayer,
     scatter_cache_sk,
@@ -22,6 +23,11 @@ from vllm_ascend.models.deepseek_v41.cache_config import (
     uses_a5_packed_cache,
 )
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
+from vllm_ascend.ops.triton.hif4_indexer import (
+    quant_dequant_hif4_indexer_query,
+    run_hif4_bf16_indexer,
+    write_hif4_bf16_indexer_cache,
+)
 from vllm_ascend.ops.triton.prepare_indexer_indices import (
     prepare_indexer_indices,
     register_indexer_warmup,
@@ -62,6 +68,7 @@ class DeepseekV41Indexer(nn.Module):
         super().__init__()
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
+        self.hif4_indexer = bool(envs_ascend.VLLM_ASCEND_HIF4_INDEXER and self.packed_cache_ops is not None)
         self.compress_ratio = compress_ratio
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
@@ -94,6 +101,7 @@ class DeepseekV41Indexer(nn.Module):
         # The QW kernel is specialized for this Flash shape. Other shapes use the standard indexer projections.
         if (
             self.packed_cache_ops is not None
+            and not self.hif4_indexer
             and shape == _QW_FLASH_SHAPE
             and self.weights_proj.weight.dtype == torch.bfloat16
             and main_q_projection.can_share_mxfp8_input(self.wq_b, group_size=32)
@@ -124,7 +132,7 @@ class DeepseekV41Indexer(nn.Module):
                     f"{prefix}.k_cache_folded",
                     make_folded_index_cache_spec(block_size=vllm_config.cache_config.block_size),
                 )
-                if is_candidate_source and uses_a5_packed_cache()
+                if is_candidate_source and uses_a5_packed_cache() and not self.hif4_indexer
                 else None
             )
 
@@ -154,6 +162,9 @@ class DeepseekV41Indexer(nn.Module):
         DeviceOperator.apply_partial_rotary_inplace(key, cos, sin, start=self.width - self.rope_width, end=self.width)
         key = key.squeeze(1)
         k_cache, scale_cache = self.k_cache.kv_cache
+        if self.hif4_indexer:
+            write_hif4_bf16_indexer_cache(key, slots, k_cache)
+            return
         if self.packed_cache_ops is not None:
             self.packed_cache_ops.write_index_cache((k_cache, scale_cache), slots, key)
             if self.k_cache_folded is not None:
@@ -232,6 +243,8 @@ class DeepseekV41Indexer(nn.Module):
         return self._output(self.weights_proj, hidden_states).float() * self.weights_scale
 
     def quantize_query(self, query):
+        if self.hif4_indexer:
+            return quant_dequant_hif4_indexer_query(query)
         if self.packed_cache_ops is not None:
             return quantize_mxfp4_indexer(query)
         return quantize_indexer_query(query)
@@ -287,6 +300,21 @@ class DeepseekV41Indexer(nn.Module):
             if is_candidate_source:
                 candidates = torch.full(candidate_shape, -1, dtype=torch.int32, device=query.device)
             return selected, candidates
+
+        if self.hif4_indexer:
+            return run_hif4_bf16_indexer(
+                query,
+                weights,
+                positions,
+                source_cache,
+                source_metadata,
+                topk=topk,
+                compress_ratio=self.compress_ratio,
+                candidates=candidates,
+                topk_lengths=topk_lengths,
+                indices_output=indices_output,
+                quantized_query=quantized_query,
+            )
 
         if self.packed_cache_ops is not None:
             return self.packed_cache_ops.run_a5_indexer(

@@ -29,6 +29,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.kv_cache_interface import AttentionSpec, CircularBufferSpec
 
+from vllm_ascend import envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.dsa_v1 import (
     AscendDSABackend,
@@ -690,7 +691,11 @@ class AscendDSAV41Impl:
         context = get_forward_context().no_compile_layers
         source_layer = context[self.index_k_source_prefix]
         source_cache = source_layer.kv_cache
-        if self.role.uses_candidate_filter and getattr(attn.indexer, "packed_cache_ops", None) is not None:
+        if (
+            self.role.uses_candidate_filter
+            and getattr(attn.indexer, "packed_cache_ops", None) is not None
+            and not getattr(attn.indexer, "hif4_indexer", False)
+        ):
             folded_name = self.index_k_source_prefix + "_folded"
             folded_cache = context[folded_name].kv_cache
             source_cache = (*source_cache, folded_cache)
@@ -1768,6 +1773,9 @@ class AscendDSAV41IndexerMetadataBuilder(AscendDSAV41AttentionMetadataBuilder):
             residual = req.cmp_residual
 
             if self._uses_a5_packed_cache:
+                if envs_ascend.VLLM_ASCEND_HIF4_INDEXER:
+                    req.qli_metadata = None
+                    return
                 candidate_source = int(_config_value(text_config, "candidate_source_layer_id", -1))
                 ratios = _config_value(text_config, "compress_ratios")
                 emits_candidates = (

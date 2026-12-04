@@ -100,6 +100,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_HIF4_ACT_QUANT": lambda: _bool_env("VLLM_ASCEND_HIF4_ACT_QUANT", True),
     # Use fused Ascend Triton kernels for HiF4 active-expert-only weight dequant and activation QDQ.
     "VLLM_ASCEND_HIF4_USE_TRITON": lambda: _bool_env("VLLM_ASCEND_HIF4_USE_TRITON", True),
+    # Simulate exact HiF4 quantization on DeepSeek-V4.1 Indexer Q/K using BF16
+    # npu_lightning_indexer (replaces A5 MXFP4 indexer Q/K without double quantization).
+    "VLLM_ASCEND_HIF4_INDEXER": lambda: _bool_env("VLLM_ASCEND_HIF4_INDEXER", False),
 }
 
 # end-env-vars-definition

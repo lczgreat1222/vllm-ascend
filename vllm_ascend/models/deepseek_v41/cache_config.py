@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend import envs as envs_ascend
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSlidingWindowMLASpec,
@@ -89,10 +90,18 @@ def make_index_cache_spec(*, block_size, head_size, compress_ratio):
     if uses_a5_packed_cache():
         if head_size != INDEX_HEAD_DIM:
             raise ValueError(f"A5 DeepSeek V4.1 requires head size {INDEX_HEAD_DIM}, got {head_size}")
-        scale_dim = head_size // 32
-        head_size //= 2
-        dtype = torch.uint8
-        scale_dtype = torch.uint8
+        if envs_ascend.VLLM_ASCEND_HIF4_INDEXER:
+            # Store exact HiF4-QDQ'd BF16 K rows for native BF16 npu_lightning_indexer.
+            # Keep scale_dim=1 (float16) so DeepseekV41CacheLayer still identifies
+            # this cache as index_k and component offsets stay 2-byte aligned.
+            scale_dim = 1
+            dtype = torch.bfloat16
+            scale_dtype = torch.float16
+        else:
+            scale_dim = head_size // 32
+            head_size //= 2
+            dtype = torch.uint8
+            scale_dtype = torch.uint8
     else:
         dtype = torch.int8
         scale_dim = 1

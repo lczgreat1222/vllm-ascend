@@ -79,6 +79,7 @@ from vllm_ascend.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm_ascend import envs as envs_ascend
 from vllm_ascend.ops.dsa import AscendDeepseekSparseAttention, DSAModules
 from vllm_ascend.ops.rope_dsv4 import ComplexExpRotaryEmbedding
 from vllm_ascend.ops.triton.fold_indexer_cache import fold_indexer_cache_rows
@@ -710,7 +711,11 @@ class V41PPCacheHandler(PPDependencyTransport):
             if source in incoming.cache_sources:
                 self.remote_caches[f"{source}_long"] = DeepseekV41CacheLayer(vllm_config, long_prefix, long_spec)
                 self.remote_caches[f"{source}_index"] = DeepseekV41CacheLayer(vllm_config, index_prefix, index_spec)
-                if uses_a5_packed_cache() and source == config.candidate_source_layer_id:
+                if (
+                    uses_a5_packed_cache()
+                    and not envs_ascend.VLLM_ASCEND_HIF4_INDEXER
+                    and source == config.candidate_source_layer_id
+                ):
                     self.remote_caches[f"{source}_folded"] = DeepseekV41CacheLayer(
                         vllm_config, index_prefix + "_folded", make_folded_index_cache_spec(block_size=block_size)
                     )
