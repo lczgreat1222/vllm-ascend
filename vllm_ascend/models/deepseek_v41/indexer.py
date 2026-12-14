@@ -69,6 +69,16 @@ class DeepseekV41Indexer(nn.Module):
         self.owns_k = owns_k
         self.packed_cache_ops = DeviceOperator.get_dsv41_packed_cache_ops()
         self.hif4_indexer = bool(envs_ascend.VLLM_ASCEND_HIF4_INDEXER and self.packed_cache_ops is not None)
+        import os as _os
+
+        _hw_hif4_idx = _os.environ.get("DSV41_INDEXER_HIF4", "0") == "1"
+        if not _hw_hif4_idx and vllm_config is not None:
+            _hf_cfg = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+            _qc = getattr(_hf_cfg, "quantization_config", None) if _hf_cfg is not None else None
+            if isinstance(_qc, dict) and isinstance(_qc.get("hif4_export"), dict):
+                _hw_hif4_idx = _qc["hif4_export"].get("indexer") == "HIF4_DYNAMIC"
+        self.hw_hif4_indexer = bool(_hw_hif4_idx and not self.hif4_indexer)
+        self._hif4_idx_dbg = 0 if _os.environ.get("HIF4_DEBUG", "0") == "1" else 999999
         self.compress_ratio = compress_ratio
         self.n_heads = int(config.index_n_heads)
         self.width = int(config.index_head_dim)
@@ -161,6 +171,13 @@ class DeepseekV41Indexer(nn.Module):
         key = self.k_norm(self.wk(latent)).view(-1, 1, self.width)
         DeviceOperator.apply_partial_rotary_inplace(key, cos, sin, start=self.width - self.rope_width, end=self.width)
         key = key.squeeze(1)
+        if getattr(self, "hw_hif4_indexer", False):
+            from vllm_ascend.quantization.methods.w4a4.w4a4_hif4_dsv41 import hw_hif4_qdq
+
+            if self._hif4_idx_dbg < 2:
+                self._hif4_idx_dbg += 1
+                print(f"[DSV41_HIF4_INDEXER] write_k_cache hw_hif4_qdq key={tuple(key.shape)}", flush=True)
+            key = hw_hif4_qdq(key)
         k_cache, scale_cache = self.k_cache.kv_cache
         if self.hif4_indexer:
             write_hif4_bf16_indexer_cache(key, slots, k_cache)
@@ -243,6 +260,13 @@ class DeepseekV41Indexer(nn.Module):
         return self._output(self.weights_proj, hidden_states).float() * self.weights_scale
 
     def quantize_query(self, query):
+        if getattr(self, "hw_hif4_indexer", False):
+            from vllm_ascend.quantization.methods.w4a4.w4a4_hif4_dsv41 import hw_hif4_qdq
+
+            if self._hif4_idx_dbg < 4:
+                self._hif4_idx_dbg += 1
+                print(f"[DSV41_HIF4_INDEXER] quantize_query hw_hif4_qdq query={tuple(query.shape)}", flush=True)
+            query = hw_hif4_qdq(query)
         if self.hif4_indexer:
             return quant_dequant_hif4_indexer_query(query)
         if self.packed_cache_ops is not None:

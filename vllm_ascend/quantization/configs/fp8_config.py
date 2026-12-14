@@ -198,6 +198,24 @@ class AscendDeepseekV4FP8Config(DeepseekV4FP8Config):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.quant_description = {}
+        self._resolved_hif4_export: dict | None = None
+
+    def _get_hif4_export(self) -> dict:
+        if self._resolved_hif4_export is None:
+            info: dict = {}
+            try:
+                from vllm.config import get_current_vllm_config
+
+                hf_cfg = get_current_vllm_config().model_config.hf_config
+                qc = getattr(hf_cfg, "quantization_config", None)
+                if isinstance(qc, dict) and isinstance(qc.get("hif4_export"), dict):
+                    info = qc["hif4_export"]
+            except Exception:
+                return {}
+            self._resolved_hif4_export = info
+            if info:
+                logger.info_once("AscendDeepseekV4FP8Config detected offline hif4_export: %s", str(info))
+        return self._resolved_hif4_export
 
     def _get_moe_quant_algo(self) -> str:
         algo = getattr(self, "moe_quant_algo", "") or ""
@@ -217,19 +235,42 @@ class AscendDeepseekV4FP8Config(DeepseekV4FP8Config):
         layer: torch.nn.Module,
         prefix: str,
     ) -> Optional["QuantizeMethodBase"]:
+        import os as _os
+
         from ..method_adapters import (
             AscendFusedMoEMethod,
             AscendLinearMethod,
         )
 
+        hif4_export = self._get_hif4_export()
+        is_mtp = "mtp." in prefix
+
         if isinstance(layer, LinearBase):
+            if (
+                not is_mtp
+                and ".shared_experts." in prefix
+                and hif4_export.get("shared_experts") == "W4A4_HIFP4"
+            ):
+                from ..methods.w4a4.w4a4_hif4_dsv41 import AscendW4A4HiF4DSPreQuantLinearMethod
+
+                logger.info_once("Using direct-load native 960DT W4A4_HIFP4 linear for shared_experts!")
+                return AscendLinearMethod(AscendW4A4HiF4DSPreQuantLinearMethod())
             scheme_class = get_scheme_class(FP8_METHOD, "ds_linear")
             assert scheme_class is not None, f"No scheme registered for {FP8_METHOD}/ds_linear"
             quant_method = AscendLinearMethod(scheme_class(self.weight_block_size))
             return quant_method
         if is_fused_moe_layer(layer):
             moe_quant_algo = self._get_moe_quant_algo()
-            if moe_quant_algo in ("HIF4", "HIFP4"):
+            if not is_mtp and hif4_export.get("routed_experts") == "W4A4_HIFP4":
+                from ..methods.w4a4.w4a4_hif4_dsv41 import AscendW4A4HiF4DSPreQuantFusedMoEMethod
+
+                logger.info_once("Using direct-load native 960DT W4A4_HIFP4 routed-MoE (ZERO online requant)!")
+                scheme_class = AscendW4A4HiF4DSPreQuantFusedMoEMethod
+            elif not is_mtp and _os.environ.get("DSV41_ROUTED_MOE_HIF4", "0") == "1":
+                from ..methods.w4a4.w4a4_hif4_dsv41 import AscendW4A4HiF4DSDynamicFusedMoEMethod
+
+                scheme_class = AscendW4A4HiF4DSDynamicFusedMoEMethod
+            elif moe_quant_algo in ("HIF4", "HIFP4"):
                 scheme_class = get_scheme_class("W4A4_HIFP4", "moe")
                 assert scheme_class is not None, "No scheme registered for W4A4_HIFP4/moe"
             elif self.expert_dtype == "fp4":

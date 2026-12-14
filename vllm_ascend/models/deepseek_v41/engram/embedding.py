@@ -13,6 +13,7 @@ storage and lookup; upstream rank selection and hash gathering are reused:
 """
 
 import json
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -281,6 +282,11 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 # routing later in that same forward.
                 torch.zeros(codes_shape, dtype=self.storage_dtype, device=device),
                 torch.zeros(scales_shape, dtype=self.scale_dtype, device=device) if quantized else None,
+            )
+        if os.environ.get("DSV41_ENGRAM_CPU_FALLBACK", "0") == "1":
+            return (
+                torch.zeros(codes_shape, dtype=self.storage_dtype, device="cpu"),
+                torch.zeros(scales_shape, dtype=self.scale_dtype, device="cpu") if quantized else None,
             )
         if self.local_vmm:
             assert self._shared_group is not None
@@ -629,6 +635,7 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
 def _torch_lookup(embed: AscendParallelEngramEmbedding, indices, out) -> None:
     """CPU reference used by tests and bring-up without a device table."""
     heads = embed.part_n_hash_cols
+    indices = indices.cpu()
     columns = indices[:, embed.head_start : embed.head_start + heads].long()
     owned = (columns >= embed.vocab_start_idx) & (columns < embed.vocab_end_idx)
     local = torch.where(owned, columns - embed.vocab_start_idx, 0).reshape(-1)
@@ -649,7 +656,7 @@ def _torch_lookup(embed: AscendParallelEngramEmbedding, indices, out) -> None:
             )
         decoded = (codes.float().unflatten(-1, (-1, embed.block_size)) * scales.unsqueeze(-1)).flatten(-2).bfloat16()
     decoded = decoded.view(indices.shape[0], heads, embed.dim)
-    out[:, :heads].copy_(torch.where(owned.unsqueeze(-1), decoded, 0.0))
+    out[:, :heads].copy_(torch.where(owned.unsqueeze(-1), decoded, 0.0).to(out.device))
 
 
 def engram_storage_dtype(root, layer_id: int) -> torch.dtype:
