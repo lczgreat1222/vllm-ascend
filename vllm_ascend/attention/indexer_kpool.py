@@ -6,6 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
+import os
+import re
 from typing import Any
 
 import torch
@@ -857,6 +859,42 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             )
         self._init_cann_ops()
         self._head_weight_f32 = None
+        self._indexer_hif4 = self._resolve_indexer_hif4(vllm_indexer)
+
+    @staticmethod
+    def _resolve_indexer_hif4(vllm_indexer: Any) -> bool:
+        env_val = os.environ.get("GLM53_INDEXER_HIF4")
+        if env_val is not None:
+            return env_val.strip().lower() not in ("0", "false", "no", "off", "")
+        quant_config = getattr(vllm_indexer, "quant_config", None)
+        qdesc = getattr(quant_config, "quant_description", None)
+        if not isinstance(qdesc, dict):
+            return False
+        prefix = getattr(vllm_indexer, "prefix", "")
+        if qdesc.get(f"{prefix}.quant_type") == "HIF4_DYNAMIC":
+            return True
+        if qdesc.get("hif4_indexer_quant_type") == "HIF4_DYNAMIC" or qdesc.get("indexer_quant_type") == "HIF4_DYNAMIC":
+            opt = qdesc.get("optional")
+            layers = opt.get("indexer_hif4_layers") if isinstance(opt, dict) else None
+            if isinstance(layers, list) and layers:
+                m = re.search(r"\.layers\.(\d+)\.", prefix)
+                return bool(m and int(m.group(1)) in layers)
+            return True
+        return False
+
+    @staticmethod
+    def _hw_hif4_qdq(x: torch.Tensor) -> torch.Tensor:
+        for mod_name in (
+            "vllm_ascend.quantization.methods.w4a4.w4a4_hif4_native",
+            "vllm_ascend.quantization.methods.w4a4.w4a4_hif4_modelslim",
+            "vllm_ascend.quantization.methods.w4a4.w4a4_hif4_dsv41",
+        ):
+            try:
+                mod = import_module(mod_name)
+                return mod.hw_hif4_qdq(x)
+            except ImportError:
+                continue
+        raise RuntimeError("hw_hif4_qdq unavailable: install w4a4_hif4_native or w4a4_hif4_modelslim.")
 
     @property
     def topk_output_width(self) -> int:
@@ -1113,6 +1151,9 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             cmp_ratio=self.index_kpool,
             norm_eps=norm_eps,
         )
+        if self._indexer_hif4:
+            logger.info_once("[GLM53_INDEXER_HIF4] Hardware 960DT HiF4 QDQ active on KPool Indexer Q/K.")
+            pooled_key = self._hw_hif4_qdq(pooled_key)
         if int8:
             pooled_key, pooled_scales = self._symmetric_int8(pooled_key)
         else:
@@ -1152,6 +1193,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 return output[:, :output_width].unsqueeze(1)
             return torch.full((num_tokens, 1, output_width), -1, dtype=torch.int32, device=hidden_states.device)
         assert q_values is not None and weights is not None
+        if self._indexer_hif4:
+            q_values = self._hw_hif4_qdq(q_values)
         # Under TP row sharding the scorer and packer address the rank's
         # slice only; every sliced row still scores its full visible key
         # history, so the packed indices are bitwise-equal to the

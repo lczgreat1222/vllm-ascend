@@ -91,6 +91,7 @@ from .multimodal import (
     Glm5NextVisionTransformer,
 )
 from .ops.mhc_ops import hc_contract, hc_expand
+from vllm_ascend.device.delivered_op import delivered_op
 
 # Trained GLM-5.3-Flash values formerly supplied by vLLM's vendored config.
 _MHC_TAU = 0.05
@@ -542,16 +543,29 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ):
-        layer_input, post_mix, res_mix = torch.ops._C_ascend.npu_hc_pre_v2(
-            x,
+        # Ascend 960DT (A6): in-tree npu_hc_pre_v2 hits AICore LOAD3D errcode 155
+        # under torch.compile/ACLGraph; use CANN 9.3.0 delivered mhc_pre_sinkhorn
+        # (matching deepseek_v4/model.py, cos=1.000000 vs mhc_pre_torch).
+        fn = delivered_op("mhc_pre_sinkhorn")
+        added_axis = x.dim() == 3
+        x_in = x.unsqueeze(1) if added_axis else x
+        out = fn(
+            x_in,
             hc_fn,
             hc_scale,
             hc_base,
             self.n,
             self.mhc_sinkhorn_iterations,
-            self.rms_norm_eps,
             self.hc_eps,
+            self.rms_norm_eps,
+            False,
         )
+        layer_input, post_mix, res_mix = out[0], out[1], out[2]
+        if added_axis:
+            layer_input = layer_input.squeeze(1)
+            post_mix = post_mix.squeeze(1)
+            res_mix = res_mix.squeeze(1)
+        res_mix = res_mix.reshape(*res_mix.shape[:-1], self.n, self.n)
         # HcPre uses 2 * sigmoid for post mixing; retain the model's scale.
         if self.mhc_post_mult_value != 2.0:
             post_mix = post_mix * (self.mhc_post_mult_value / 2.0)
@@ -566,9 +580,7 @@ class Glm5NextDecoderLayer(nn.Module):
         post: torch.Tensor,
         comb: torch.Tensor,
     ):
-        return torch.ops._C_ascend.npu_hc_post(
-            x.unsqueeze(0), residual.unsqueeze(0), post.squeeze(-1).unsqueeze(0), comb.unsqueeze(0)
-        ).squeeze(0)
+        return torch_npu.npu_mhc_post(residual, comb, x, post.squeeze(-1))
 
     def hc_post_pre(
         self,

@@ -50,7 +50,7 @@ from vllm_ascend.utils import (
     is_hif8_c8_kv_quant,
 )
 
-from ..methods import get_scheme_class
+from ..methods import get_scheme_class, has_native_hif4_hardware
 from ..utils import is_fused_moe_layer
 
 _MOE_WEIGHT_LOADER_NAME_MAP = {
@@ -479,6 +479,19 @@ def create_scheme_for_layer(
         err_msg = f"Could not determine quantization type for layer {prefix} (layer_type={layer_type})."
         logger.error(err_msg)
         raise ValueError(err_msg)
+
+    # On Ascend 960DT (native hifloat4_x2 hardware), dispatch standard ModelSlim
+    # W4A4_HIFP4 linear/moe layers to the native 960DT hardware scheme (W4A4_HIF4),
+    # while keeping A5/950 software/Triton fake-quant when native hardware is absent.
+    if quant_type == "W4A4_HIFP4" and layer_type in ("linear", "moe") and has_native_hif4_hardware():
+        native_cls = get_scheme_class("W4A4_HIF4", layer_type)
+        if native_cls is not None:
+            logger.info_once(
+                "[quantization] Native Ascend 960DT HiFloat4 detected: routing W4A4_HIFP4/%s -> %s",
+                layer_type,
+                native_cls.__name__,
+            )
+            return native_cls()
 
     # Use registry to get scheme class
     scheme_cls = get_scheme_class(quant_type, layer_type)
@@ -911,6 +924,12 @@ class AscendModelSlimConfig(QuantizationConfig):
                 quant_type = self.quant_description.get(f"{prefix}.indexer.quant_type")
                 if quant_type is None:
                     quant_type = self.quant_description["indexer_quant_type"]
+                if quant_type == "HIF4_DYNAMIC":
+                    logger.info_once(
+                        "[quantization] Indexer HIF4_DYNAMIC on %s is handled in the indexer backend.",
+                        prefix,
+                    )
+                    return None
                 scheme = create_scheme_for_layer(quant_type, prefix, "attention")
             elif self.is_c8_quant_layer(prefix):
                 from ..methods.kv_cache.kv_c8 import AscendC8KVCacheAttentionMethod

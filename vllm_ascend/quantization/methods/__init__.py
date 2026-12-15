@@ -48,12 +48,15 @@ from .kv_cache import AscendFAQuantAttentionMethod
 from .registry import get_scheme_class, register_scheme
 from .w4a4 import (
     AscendW4A4FlatQuantDynamicLinearMethod,
+    AscendW4A4HiF4NativeFusedMoEMethod,
+    AscendW4A4HiF4NativeLinearMethod,
     AscendW4A4HiFPDynamicFusedMoEMethod,
     AscendW4A4HiFPDynamicLinearMethod,
     AscendW4A4LaosDynamicLinearMethod,
     AscendW4A4MXFP4DynamicFusedMoEMethod,
     AscendW4A4MXFP4DynamicLinearMethod,
     AscendW4A4MXFP4FlatQuantDynamicLinearMethod,
+    has_native_hif4_hardware,
 )
 from .w4a8 import (
     AscendW4A8DynamicFusedMoEMethod,
@@ -84,6 +87,8 @@ def is_mx_quant_type(instance: Any) -> bool:
     """Checks if the quantization method is a microscaling (MX) or HiF4 type."""
     MX_QUANT_TYPES = (
         AscendW8A8MXFP8DynamicLinearMethod,
+        AscendW4A4HiF4NativeLinearMethod,
+        AscendW4A4HiF4NativeFusedMoEMethod,
         AscendW4A4HiFPDynamicLinearMethod,
         AscendW4A4HiFPDynamicFusedMoEMethod,
         AscendW4A4MXFP4DynamicLinearMethod,
@@ -129,8 +134,11 @@ __all__ = [
     "AscendW4A8DynamicLinearMethod",
     "AscendW4A16FusedMoEMethod",
     "AscendW4A4FlatQuantDynamicLinearMethod",
+    "AscendW4A4HiF4NativeLinearMethod",
+    "AscendW4A4HiF4NativeFusedMoEMethod",
     "AscendW4A4HiFPDynamicLinearMethod",
     "AscendW4A4HiFPDynamicFusedMoEMethod",
+    "has_native_hif4_hardware",
     "AscendW4A4LaosDynamicLinearMethod",
     "AscendFAQuantAttentionMethod",
     "AscendW4A4MXFP4DynamicLinearMethod",

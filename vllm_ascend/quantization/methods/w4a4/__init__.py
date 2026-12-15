@@ -17,6 +17,11 @@
 """W4A4 quantization methods for Ascend NPU."""
 
 from .w4a4_flatquant import AscendW4A4FlatQuantDynamicLinearMethod
+from .w4a4_hif4_native import (
+    AscendW4A4HiF4NativeFusedMoEMethod,
+    AscendW4A4HiF4NativeLinearMethod,
+    has_native_hif4_hardware,
+)
 from .w4a4_hifp4 import AscendW4A4HiFPDynamicFusedMoEMethod, AscendW4A4HiFPDynamicLinearMethod
 from .w4a4_laos_dynamic import AscendW4A4LaosDynamicLinearMethod
 from .w4a4_mxfp4 import AscendW4A4MXFP4DynamicFusedMoEMethod, AscendW4A4MXFP4DynamicLinearMethod
@@ -24,10 +29,13 @@ from .w4a4_mxfp4_flatquant import AscendW4A4MXFP4FlatQuantDynamicLinearMethod
 
 __all__ = [
     "AscendW4A4FlatQuantDynamicLinearMethod",
+    "AscendW4A4HiF4NativeFusedMoEMethod",
+    "AscendW4A4HiF4NativeLinearMethod",
     "AscendW4A4HiFPDynamicFusedMoEMethod",
     "AscendW4A4HiFPDynamicLinearMethod",
     "AscendW4A4LaosDynamicLinearMethod",
     "AscendW4A4MXFP4DynamicFusedMoEMethod",
     "AscendW4A4MXFP4DynamicLinearMethod",
     "AscendW4A4MXFP4FlatQuantDynamicLinearMethod",
+    "has_native_hif4_hardware",
 ]

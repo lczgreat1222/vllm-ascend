@@ -7,6 +7,9 @@ requantization at serving time!):
        scales (float32 [E, N, K/64]) directly from safetensors, zero-copy
        transposes views in ``process_weights_after_loading``, and runs real
        960DT ``cann_ops_nn.dynamic_hi_f4_quant`` + ``npu_grouped_matmul(HiF4)``.
+       When ``DSV41_HIF4_FUSED_SWIGLU=1`` (default), fuses ``npu_swiglu`` +
+       ``dynamic_hi_f4_quant`` into CANN 9.3.0 ``cann_ops_nn.swiglu_hi_f4_quant``
+       via ``apply_gmm1_act_quant`` (set ``DSV41_HIF4_FUSED_SWIGLU=0`` for A/B).
   2. ``AscendW4A4HiF4DSPreQuantLinearMethod``:
        Loads pre-quantized HiF4 shared-expert weights (uint8 [N, K/2]) and
        scales (float32 [N, K/64]) directly from safetensors, zero-copy
@@ -42,7 +45,16 @@ _MXFP4_GROUP_SIZE = 32
 _ACL_BF16 = 27
 _DYN_HIF4_FN = None
 _ANTI_HIF4_FN = None
+_SWIGLU_HIF4_FN = None
 _E2M1_LUTS: dict[torch.device, torch.Tensor] = {}
+
+
+def _env_flag(names: tuple[str, ...], default: bool) -> bool:
+    for name in names:
+        val = os.environ.get(name)
+        if val is not None:
+            return val.strip().lower() not in ("0", "false", "no", "off", "")
+    return default
 
 
 def _get_dyn_hif4():
@@ -67,6 +79,23 @@ def _get_anti_hif4():
             raise RuntimeError("torch.ops.cann_ops_nn.anti_hi_f4_quant is unavailable")
         _ANTI_HIF4_FN = fn
     return _ANTI_HIF4_FN
+
+
+def _get_swiglu_hif4():
+    """Return CANN 9.3.0 fused ``torch.ops.cann_ops_nn.swiglu_hi_f4_quant``.
+
+    Uses the CANN Python OpBuilder wrapper (manual DT_HIFLOAT4 / DT_HIFLOAT4_SCALE
+    tagging on uint8 / float32 tensors), avoiding the torch_npu wrapper SIGSEGV.
+    """
+    global _SWIGLU_HIF4_FN
+    if _SWIGLU_HIF4_FN is None:
+        import cann_ops_nn.ops.quant.swiglu_hi_f4_quant  # noqa: F401
+
+        fn = getattr(getattr(torch.ops, "cann_ops_nn", None), "swiglu_hi_f4_quant", None)
+        if fn is None:
+            raise RuntimeError("torch.ops.cann_ops_nn.swiglu_hi_f4_quant is unavailable")
+        _SWIGLU_HIF4_FN = fn
+    return _SWIGLU_HIF4_FN
 
 
 def hw_hif4_qdq(x: torch.Tensor) -> torch.Tensor:
@@ -213,18 +242,45 @@ class AscendW4A4HiF4DSPreQuantFusedMoEMethod(AscendMoEScheme):
     Loads offline-exported HiF4 weights (uint8) and scales (float32, group=64)
     straight from safetensors, zero-copy transposes them after loading, and
     executes every MoE forward with real 960DT HiF4 grouped matmul.
+
+    SwiGLU+HiF4 fusion:
+      - Controlled by ``DSV41_HIF4_FUSED_SWIGLU`` / ``VLLM_ASCEND_HIF4_FUSED_SWIGLU``
+        (default ``1``). When enabled, ``apply_gmm1_act_quant`` executes
+        ``apply_gmm1`` followed by ``torch.ops.cann_ops_nn.swiglu_hi_f4_quant``
+        in one fused kernel, eliminating the intermediate BF16 write/read of
+        ``npu_swiglu`` + ``dynamic_hi_f4_quant``.
+      - Set ``DSV41_HIF4_FUSED_SWIGLU=0`` for instant A/B fallback to unfused
+        ``npu_swiglu`` + ``dynamic_hi_f4_quant``.
+      - Override op knobs if needed via ``HIF4_SWIGLU_ACTIVATE_LEFT`` (default 1),
+        ``HIF4_SWIGLU_MODE`` (default 0), ``HIF4_SWIGLU_CLAMP_LIMIT`` (default 65504.0),
+        ``HIF4_SCALE_ALG`` (default 0).
     """
 
     supports_eplb = False
     model_dtype = None
     quant_type: QuantType = QuantType.NONE
-    fused_activations = frozenset()
+    fused_activations = frozenset({"silu"})
 
     def __init__(self):
         self.group_size = _HIF4_GROUP_SIZE
         self.dynamic_eplb = False
         self.use_expert_weight_list = False
         self._debug_calls = 0 if os.environ.get("HIF4_DEBUG", "0") == "1" else 999999
+        self._use_fused_swiglu = _env_flag(
+            ("DSV41_HIF4_FUSED_SWIGLU", "VLLM_ASCEND_HIF4_FUSED_SWIGLU"),
+            default=True,
+        )
+        # vLLM w13 packs [gate, up] -> gate is the LEFT half (activate_left=True).
+        # Verify on NPU with tools/test_swiglu_hi_f4_quant.py.
+        self._swiglu_activate_left = _env_flag(("HIF4_SWIGLU_ACTIVATE_LEFT",), default=True)
+        self._swiglu_mode = int(os.environ.get("HIF4_SWIGLU_MODE", "0"))
+        self._swiglu_clamp_limit = float(os.environ.get("HIF4_SWIGLU_CLAMP_LIMIT", "65504.0"))
+        self._scale_alg = int(os.environ.get("HIF4_SCALE_ALG", "0"))
+
+    def supports_fused_activation(self, activation) -> bool:
+        if not self._use_fused_swiglu:
+            return False
+        return getattr(activation, "value", activation) in self.fused_activations
 
     @staticmethod
     def get_weight(
@@ -321,7 +377,7 @@ class AscendW4A4HiF4DSPreQuantFusedMoEMethod(AscendMoEScheme):
             print(
                 f"[DSV41_HIF4_PREQUANT_MOE] gmm1 #{self._debug_calls}: x={tuple(hidden_states.shape)} "
                 f"w13={tuple(layer.w13_weight.shape)} s13={tuple(layer.w13_weight_scale.shape)} "
-                f"glt={mlp_compute_input.group_list_type}",
+                f"glt={mlp_compute_input.group_list_type} fused_swiglu={self._use_fused_swiglu}",
                 flush=True,
             )
 
@@ -345,6 +401,37 @@ class AscendW4A4HiF4DSPreQuantFusedMoEMethod(AscendMoEScheme):
             scale_dtype=torch_npu.hifloat4_scale,
             per_token_scale_dtype=torch_npu.hifloat4_scale,
         )[0]
+
+    def apply_gmm1_act_quant(
+        self, mlp_compute_input: MoEMlpComputeInput
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Execute GMM1 followed by fused ``cann_ops_nn.swiglu_hi_f4_quant``."""
+        hidden_states = self.apply_gmm1(mlp_compute_input)
+        if hidden_states.shape[0] == 0:
+            half_packed = hidden_states.shape[-1] // 4
+            return hidden_states.new_empty((0, half_packed), dtype=torch.uint8), None
+
+        # Preserve DeepSeek-V4.1 swiglu_limit clamping (matches moe_mlp.py).
+        swiglu_limit = getattr(mlp_compute_input, "swiglu_limit", 0.0)
+        if swiglu_limit and swiglu_limit > 0:
+            gate, up = hidden_states.chunk(2, dim=-1)
+            gate.clamp_(max=swiglu_limit)
+            up.clamp_(min=-swiglu_limit, max=swiglu_limit)
+
+        if not hidden_states.is_contiguous():
+            hidden_states = hidden_states.contiguous()
+
+        q_act, s_act = _get_swiglu_hif4()(
+            hidden_states,
+            activate_dim=-1,
+            activate_left=self._swiglu_activate_left,
+            swiglu_mode=self._swiglu_mode,
+            clamp_limit=self._swiglu_clamp_limit,
+            axis=-1,
+            scale_alg=self._scale_alg,
+        )
+        dispose_tensor(hidden_states)
+        return q_act, s_act
 
     def apply_act_quant(
         self, mlp_compute_input: MoEMlpComputeInput, hidden_states: torch.Tensor
