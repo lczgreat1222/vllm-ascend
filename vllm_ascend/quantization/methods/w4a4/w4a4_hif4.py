@@ -15,11 +15,13 @@
 # limitations under the License.
 #
 
+import os
 from typing import Any
 
 import torch
 import torch_npu
 from vllm.config import get_current_vllm_config
+from vllm.logger import logger
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -276,6 +278,29 @@ def _restore_hif4_moe_weight(weight: torch.Tensor) -> torch.Tensor:
     return restored
 
 
+_BITREV_NP_LUT = None
+
+
+def _repack_modelslim_1120_hif4_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Convert ModelSlim 1120 HiF4 scale packing to CANN 9.3.0 hardware hifloat4_scale layout.
+
+    Runs vectorized on CPU NumPy to avoid queueing billions of scalar NPU index ops.
+    """
+    global _BITREV_NP_LUT
+    import numpy as np
+
+    if _BITREV_NP_LUT is None:
+        _BITREV_NP_LUT = np.array([int(f"{i:08b}"[::-1], 2) for i in range(256)], dtype=np.uint8)
+    dev = scale.device
+    arr = scale.detach().cpu().contiguous().numpy().view(np.uint8).reshape(*scale.shape, 4)
+    out = np.empty_like(arr)
+    out[..., 0] = arr[..., 3]
+    out[..., 1] = _BITREV_NP_LUT[arr[..., 2]]
+    out[..., 2] = _BITREV_NP_LUT[arr[..., 0]]
+    out[..., 3] = _BITREV_NP_LUT[arr[..., 1]]
+    return torch.from_numpy(out.view(np.float32).reshape(scale.shape)).to(device=dev)
+
+
 @register_scheme("W4A4_HIF4", "moe")
 @register_scheme("W4A4_HIFP4", "moe")
 class AscendW4A4HiF4DynamicFusedMoEMethod(AscendMoEScheme):
@@ -420,6 +445,10 @@ class AscendW4A4HiF4DynamicFusedMoEMethod(AscendMoEScheme):
                 },
             )
         if get_ascend_device_type() == AscendDeviceType.A6:
+            if os.environ.get("GLM53_FIX_HIF4_SCALE_PACKING", "0").strip().lower() in ("1", "true", "yes", "on"):
+                logger.info_once("[W4A4_HIF4] Repacking ModelSlim-1120 HiF4 weight_scale bits to CANN 9.3.0 hardware layout.")
+                layer.w13_weight_scale.data = _repack_modelslim_1120_hif4_scale(layer.w13_weight_scale.data)
+                layer.w2_weight_scale.data = _repack_modelslim_1120_hif4_scale(layer.w2_weight_scale.data)
             # HiFloat4_SCALE is direction-dependent packed storage. A plain
             # transpose+contiguous does not convert its encoding to axis=-2.
             # Preserve the checkpoint's K-packed data and both transposed

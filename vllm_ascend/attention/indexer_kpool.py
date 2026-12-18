@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Cache metadata and execution backends for the GLM-Next pooled indexer."""
 
+import os
 from dataclasses import dataclass
 from functools import partial
 from importlib import import_module
@@ -20,6 +21,7 @@ from vllm.distributed import (
     get_tp_group,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -837,6 +839,18 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             "_norm_bias_f32",
         ):
             self.register_buffer(name, None, persistent=False)
+        self._indexer_hif4 = os.environ.get("GLM53_INDEXER_HIF4", "0").strip().lower() in ("1", "true", "yes", "on")
+        self._use_triton_kpool = os.environ.get("GLM53_TRITON_KPOOL", "0").strip().lower() in ("1", "true", "yes", "on")
+
+    @staticmethod
+    def _hw_hif4_qdq(x: torch.Tensor) -> torch.Tensor:
+        import cann_ops_nn
+        orig_shape = x.shape
+        orig_dtype = x.dtype
+        x2d = x.reshape(-1, orig_shape[-1]).contiguous()
+        q, scale = cann_ops_nn.dynamic_hi_f4_quant(x2d, axis=-1)
+        dq = cann_ops_nn.anti_hi_f4_quant(q, scale, dst_type=orig_dtype)
+        return dq.reshape(orig_shape)
 
     @property
     def topk_output_width(self) -> int:
@@ -944,6 +958,17 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 k_hidden = F.pad(k_hidden, (0, 0, 0, padding))
             gathered_hidden = get_pcp_group().all_gather(k_hidden.contiguous(), dim=0)
             k_hidden = torch.index_select(gathered_hidden, 0, restore_indices)
+        if self._use_triton_kpool:
+            return self._forward_triton(
+                k_hidden,
+                q_values,
+                weights,
+                indexer_cache,
+                tail_cache,
+                indexer_metadata,
+                tail_metadata,
+                compute_topk=compute_topk,
+            )
         return self._forward_cann(
             k_hidden,
             q_values,
@@ -955,6 +980,117 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             compute_topk=compute_topk,
             indexer_scale_cache=indexer_scale_cache,
         )
+
+    def _forward_triton(
+        self,
+        hidden_states: torch.Tensor,
+        q_values: torch.Tensor | None,
+        weights: torch.Tensor | None,
+        indexer_cache: torch.Tensor,
+        tail_cache: torch.Tensor,
+        indexer_metadata: AscendIndexerKPoolMetadata,
+        tail_metadata: AscendIndexerKPoolTailMetadata,
+        *,
+        compute_topk: bool,
+    ) -> torch.Tensor | None:
+        from vllm_ascend.ops.triton.glm5_next_kpool_tail_compress import (
+            glm5_next_kpool_tail_compress_and_write_cache_triton,
+        )
+        from vllm_ascend.ops.triton.glm5_next_lightning_indexer import (
+            glm5_next_lightning_indexer_triton,
+        )
+
+        logger.info_once("[GLM53_TRITON_KPOOL] Using in-tree Triton KPool compressor + lightning indexer on 960DT.")
+        cache_metadata = indexer_metadata.write_metadata or indexer_metadata
+        num_tokens = q_values.shape[0] if q_values is not None else indexer_metadata.positions.shape[0]
+        output_width = self.topk_tokens + self.index_kpool - 1
+        if hidden_states.shape[0] == 0:
+            if not compute_topk:
+                return None
+            if self.topk_indices_buffer is not None:
+                return self.topk_indices_buffer[:0, :output_width].unsqueeze(1)
+            return torch.empty((0, 1, output_width), dtype=torch.int32, device=hidden_states.device)
+
+        norm_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", 1e-6))
+        k = F.linear(hidden_states, self._key_weight).float()
+        if self._norm_weight_f32 is not None:
+            k = F.layer_norm(k, (self.head_dim,), self._norm_weight_f32, self._norm_bias_f32, norm_eps)
+        gate_score = F.linear(hidden_states, self._gate_weight).float()
+        if self._indexer_hif4:
+            logger.info_once("[GLM53_INDEXER_HIF4] Hardware 960DT HiF4 QDQ active on Triton KPool Indexer Q/K.")
+            k = self._hw_hif4_qdq(k.to(hidden_states.dtype)).float()
+
+        # tail_cache is [blocks, capacity, 2 * head_dim] (possibly strided across blocks);
+        # view as [blocks, 2, capacity, head_dim] zero-copy for Triton kernel.
+        b_sz, cap, _ = tail_cache.shape
+        tail_4d = tail_cache.as_strided(
+            (b_sz, 2, cap, self.head_dim),
+            (tail_cache.stride(0), self.head_dim, tail_cache.stride(1), 1),
+        )
+        glm5_next_kpool_tail_compress_and_write_cache_triton(
+            tail_4d,
+            indexer_cache,
+            k,
+            gate_score,
+            self.index_kpool_compress_ape,
+            cache_metadata.positions,
+            cache_metadata.cum_query_lens,
+            cache_metadata.raw_seq_lens,
+            tail_metadata.slot_mapping,
+            tail_metadata.block_table,
+            cache_metadata.slot_mapping,
+            self.index_kpool,
+        )
+        if not compute_topk:
+            return None
+        if num_tokens == 0 or (
+            indexer_metadata.num_actual_tokens == 0
+            and get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.FULL
+        ):
+            if self.topk_indices_buffer is not None:
+                output = self.topk_indices_buffer[:num_tokens]
+                output.fill_(-1)
+                return output[:, :output_width].unsqueeze(1)
+            return torch.full((num_tokens, 1, output_width), -1, dtype=torch.int32, device=hidden_states.device)
+        assert q_values is not None and weights is not None
+        if self._indexer_hif4:
+            q_values = self._hw_hif4_qdq(q_values)
+
+        row_shard = indexer_metadata.indexer_row_shard
+        if row_shard is not None:
+            scoring = row_shard
+            block_table = row_shard.block_table
+            output_buffer = self.topk_indices_buffer[row_shard.start :] if self.topk_indices_buffer is not None else None
+        else:
+            scoring = indexer_metadata
+            block_table = indexer_metadata.block_table
+            output_buffer = self.topk_indices_buffer
+
+        is_graph_mode = get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
+        if is_graph_mode or indexer_metadata.seq_lens_cpu is None or indexer_metadata.seq_lens_cpu.numel() == 0:
+            max_pool_seq_len = int(block_table.shape[1] * indexer_cache.shape[1])
+        else:
+            max_pool_seq_len = int(indexer_metadata.seq_lens_cpu.max().item())
+
+        output = glm5_next_lightning_indexer_triton(
+            q_values.to(indexer_cache.dtype),
+            indexer_cache,
+            weights.to(torch.bfloat16),
+            scoring.cum_query_lens,
+            scoring.seq_lens,
+            block_table,
+            scoring.positions,
+            index_topk=self.topk_tokens,
+            index_kpool=self.index_kpool,
+            max_pool_seq_len=max_pool_seq_len,
+            output_buffer=output_buffer,
+            pack_tail=True,
+            allow_cache_packing=not is_graph_mode,
+        )
+        if row_shard is not None and self.topk_indices_buffer is not None:
+            _exchange_row_shard_topk(self.topk_indices_buffer, row_shard, output_width)
+            return self.topk_indices_buffer[: sum(row_shard.sizes), :output_width].unsqueeze(1)
+        return output
 
     def _init_cann_ops(self) -> None:
         try:
@@ -1069,6 +1205,9 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             cmp_ratio=self.index_kpool,
             norm_eps=norm_eps,
         )
+        if self._indexer_hif4:
+            logger.info_once("[GLM53_INDEXER_HIF4] Hardware 960DT HiF4 QDQ active on KPool Indexer Q/K.")
+            pooled_key = self._hw_hif4_qdq(pooled_key)
         if int8:
             pooled_key, pooled_scales = self._symmetric_int8(pooled_key)
         else:
@@ -1110,6 +1249,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
                 return output[:, :output_width].unsqueeze(1)
             return torch.full((num_tokens, 1, output_width), -1, dtype=torch.int32, device=hidden_states.device)
         assert q_values is not None and weights is not None
+        if self._indexer_hif4:
+            q_values = self._hw_hif4_qdq(q_values)
         # Under TP row sharding the scorer and packer address the rank's
         # slice only; every sliced row still scores its full visible key
         # history, so the packed indices are bitwise-equal to the
